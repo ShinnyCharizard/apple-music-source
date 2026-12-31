@@ -1,0 +1,135 @@
+name: Package checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+      - name: Fetch crates and run workspace tests
+        run: |
+          cargo fetch --locked
+          cargo test --workspace --locked --offline
+      - name: Build, verify, and smoke-test Linux package
+        run: |
+          python3 tools/build-linux
+          python3 tools/smoke-native dist/*-x86_64-unknown-linux-gnu --direct
+          sha256sum dist/apple-music-source-*-linux-x86_64.zip > dist/linux-x86_64.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apple-music-linux-x86_64-${{ github.sha }}
+          path: |
+            dist/apple-music-source-*-linux-x86_64.zip
+            dist/linux-x86_64.sha256
+            dist/*-x86_64-unknown-linux-gnu/plugin
+          if-no-files-found: error
+          retention-days: 30
+
+  windows:
+    needs: [linux]
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve line endings and long paths
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - name: Install NASM for aws-lc-sys
+        run: |
+          choco install nasm --no-progress -y
+          echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: apple-music-linux-x86_64-${{ github.sha }}
+          path: linux-artifact
+      - name: Build and package Windows x86_64 plugin (experimental WSL)
+        run: |
+          cargo fetch --locked
+          cargo build --locked --offline --release --target x86_64-pc-windows-msvc -p apple-music-source --bin plugin
+          worker="$(find linux-artifact -name plugin -type f | head -n 1)"
+          test -f "$worker"
+          python tools/build-windows --windows-bin target/x86_64-pc-windows-msvc/release/plugin.exe --linux-worker "$worker"
+          sha256sum dist/apple-music-source-*-windows-x86_64.zip > dist/windows-x86_64.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apple-music-windows-x86_64-${{ github.sha }}
+          path: |
+            dist/apple-music-source-*-windows-x86_64.zip
+            dist/windows-x86_64.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  draft-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Assemble SHA256SUMS
+        run: |
+          python3 - <<'EOF'
+          import hashlib, pathlib
+          root = pathlib.Path("artifacts")
+          zips = sorted(root.rglob("apple-music-source-*.zip"))
+          assert len(zips) >= 2, f"Expected Linux and Windows ZIPs, found {zips}"
+          out = pathlib.Path("release")
+          out.mkdir(exist_ok=True)
+          lines = []
+          for z in zips:
+              dst = out / z.name
+              dst.write_bytes(z.read_bytes())
+              digest = hashlib.sha256(dst.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {dst.name}")
+          (out / "SHA256SUMS").write_text("\n".join(sorted(lines, key=lambda l: l.split()[1])) + "\n")
+          EOF
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Apple Music (Lossless) ${TAG#v}" \
+            --notes "Packages for Linux x86_64 and experimental Windows x86_64 (WSL required)." \
+            release/*.zip release/SHA256SUMS

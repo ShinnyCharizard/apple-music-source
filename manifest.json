@@ -1,11 +1,11 @@
 {
   "id": "io.github.shinnycharizard.apple-music",
   "name": "Apple Music (Lossless)",
-  "version": "1.1.3",
+  "version": "2.0.0",
   "api_version": 1,
   "kind": "source",
   "runtime": "process",
-  "description": "Apple Music with separate web browsing and native lossless playback sessions. A numbered setup assistant connects both accounts. Linux x86_64; subscription required. Playback components download only when requested.",
+  "description": "Apple Music with a single account sign-in, isolated FairPlay worker, ALAC Hi-Res lossless, Dolby Atmos (E-AC-3), AAC fallback, local library index, and 2x2 playlist covers. Linux x86_64 and experimental Windows x86_64 (WSL required); subscription required. Apple's Android FairPlay libraries are never distributed and download only on request.",
   "icon": "icon.svg",
   "folder_icon": "folder.svg",
   "author": "ShinnyCharizard",
@@ -14,6 +14,7 @@
       "type": "network",
       "domains": [
         "music.apple.com",
+        "classical.music.apple.com",
         "amp-api.music.apple.com",
         "play.itunes.apple.com",
         "sf-api-token-service.itunes.apple.com",
@@ -21,7 +22,7 @@
         "mzstatic.com",
         "universal-activity-service.itunes.apple.com",
         "raw.githubusercontent.com",
-        "authorize.music.apple.com"
+        "127.0.0.1"
       ]
     },
     {

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Package Apple Music (Lossless) for Windows x86_64 (`plugin.exe` + WSL2 Linux ELF `runtime/fairplay-worker`).
+
+Usage:
+  tools/build-windows --windows-bin /path/to/plugin.exe [--linux-worker /path/to/plugin]
+"""
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+MANIFEST = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+TRIPLE = "x86_64-pc-windows-msvc"
+
+RUNTIME_FILES = [
+    "runtime/libhybris-core.so",
+    "runtime/hybris-linker/q.so",
+    "runtime/fairplay-manifest.json",
+    "runtime/stubs/out/libandroid.so",
+    "runtime/stubs/out/libOpenSLES.so",
+    "runtime/stubs/out/libdl.so",
+]
+ROOT_FILES = [
+    "manifest.json",
+    "icon.svg",
+    "folder.svg",
+    "COPYING",
+    "NOTICE",
+    "README.md",
+]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--windows-bin", type=pathlib.Path, required=True, help="Built Windows x86_64 plugin.exe")
+    parser.add_argument(
+        "--linux-worker",
+        type=pathlib.Path,
+        default=ROOT / "dist" / f'{MANIFEST["version"]}-x86_64-unknown-linux-gnu' / "plugin",
+        help="Built Linux x86_64 ELF worker binary (packaged as runtime/fairplay-worker)",
+    )
+    args = parser.parse_args()
+
+    win_bin = args.windows_bin.resolve()
+    linux_worker = args.linux_worker.resolve()
+    if not win_bin.is_file():
+        raise SystemExit(f"Windows plugin.exe not found: {win_bin}")
+    if not linux_worker.is_file():
+        raise SystemExit(f"Linux fairplay-worker ELF not found: {linux_worker} (run tools/build-linux first)")
+
+    version = MANIFEST["version"]
+    folder = ROOT / "dist" / f"{version}-{TRIPLE}"
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+
+    shutil.copy2(win_bin, folder / "plugin.exe")
+    worker_dst = folder / "runtime" / "fairplay-worker"
+    worker_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(linux_worker, worker_dst)
+    os.chmod(worker_dst, 0o755)
+
+    for rel in ROOT_FILES + RUNTIME_FILES:
+        src = ROOT / rel
+        if not src.is_file():
+            raise SystemExit(f"Required package file missing: {src}")
+        dst = folder / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    # Windows process plugins run inside an AppContainer that cannot query the
+    # host's WSL service or expose loopback audio directly. Declare the same
+    # `plugin.exe` binary as the unsandboxed desktop companion for the Windows
+    # package only (keeping the Linux package fully sandboxed without it).
+    win_manifest_path = folder / "manifest.json"
+    win_manifest = json.loads(win_manifest_path.read_text(encoding="utf-8"))
+    caps = win_manifest.setdefault("capabilities", [])
+    if not any(isinstance(c, dict) and c.get("type") == "desktop_companion" for c in caps):
+        caps.append({"type": "desktop_companion", "entry": "plugin"})
+    win_manifest_path.write_text(json.dumps(win_manifest, indent=2) + "\n", encoding="utf-8")
+
+    archive = folder.parent / f"apple-music-source-{version}-windows-x86_64.zip"
+    if archive.exists():
+        archive.unlink()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for path in sorted(folder.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(folder).as_posix())
+
+    with zipfile.ZipFile(archive) as zf:
+        infos = zf.infolist()
+        assert archive.stat().st_size <= 32 * 1024 * 1024, "Host compressed package limit (32 MiB)"
+        assert sum(i.file_size for i in infos) <= 64 * 1024 * 1024, "Host expanded package limit (64 MiB)"
+        assert all(i.file_size <= 16 * 1024 * 1024 for i in infos), "Host single-file limit (16 MiB)"
+
+    subprocess.run(["bash", (ROOT / "tools/check-package").as_posix(), folder.as_posix()], cwd=ROOT, check=True)
+    subprocess.run(["bash", (ROOT / "tools/check-package").as_posix(), archive.as_posix()], cwd=ROOT, check=True)
+
+    for path in (folder / "plugin.exe", worker_dst, archive):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        size = path.stat().st_size
+        print(f"{path} ({size} bytes)\nSHA256 {digest}")
+
+
+if __name__ == "__main__":
+    main()

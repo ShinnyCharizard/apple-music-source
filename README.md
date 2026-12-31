@@ -1,95 +1,99 @@
 # Apple Music (Lossless)
 
-Apple Music web browsing with a separate native lossless playback session.
-This version replaces the earlier source under the same plugin ID. Linux
-x86_64 and an Apple Music subscription are required. The separate experimental
-lossless plugin has a different ID; its sessions are not imported.
-Music browsing uses the name Apple Music; the plugin list distinguishes this
-package as Apple Music (Lossless). Setup follows the player's language for
-English and Spanish, with English used for other languages.
+Native Rust process source plugin for Apple Music with a single account
+sign-in, an isolated FairPlay worker process, bit-perfect ALAC Hi-Res lossless
+playback (up to 24-bit/192 kHz), Dolby Atmos (E-AC-3), AAC-LC fallback,
+SQLite-backed library browsing, lyrics, and on-demand 2x2 playlist covers.
+
+Version 2.0.0 replaces the earlier Python/Go hybrid implementation under the
+same plugin ID (`io.github.shinnycharizard.apple-music`). Linux x86_64 (native
+and Flatpak with the same package) and experimental Windows x86_64 (WSL
+required) are supported. An active Apple Music subscription is required.
+
+## Windows support (experimental)
+
+Windows x86_64 support is experimental and requires WSL. This plugin runs
+Apple's own FairPlay libraries inside WSL instead of circumventing DRM; other
+clients work around DRM directly, and this project deliberately stays away from
+those methods.
 
 ## Connect your account
 
-Open the source's settings and follow its numbered assistant:
+Open the plugin settings and follow the four-step assistant:
 
-1. Prepare playback. Download the pinned playback components when prompted.
-   The engine is included; Apple's libraries are downloaded only after a click.
-2. Connect your web library. Open Apple's authorization window from the assistant.
-   Return after granting access; the assistant checks the account's storefront.
-3. Connect lossless playback. Enter the same Apple Account and password in the
-   assistant, then enter Apple's verification code there if requested.
-4. Review both connections. Disconnecting the web library keeps native playback
-   and active audio tickets. Disconnecting playback keeps the web account.
+1. **Prepare**: Download and verify the 22 pinned Apple Android FairPlay
+   libraries into the plugin's private cache directory. Apple's proprietary
+   `.so` binaries are never bundled in this repository or in release ZIPs;
+   every file is checked against its exact byte size and SHA-256 digest before
+   installation. If automatic download is blocked on your network, open the
+   manual setup option to copy a shell/PowerShell command or import a local
+   folder containing the verified files.
+2. **Sign in**: Sign in once with your Apple Account and password, then enter
+   Apple's verification code if requested. The single authenticated session
+   drives both Apple Music catalog browsing and lossless playback.
+3. **Quality**: Choose the stereo quality cap (`Hi-Res Lossless`, `Lossless`,
+   or `High Quality AAC`) and toggle `Dolby Atmos (E-AC-3)` independently.
+4. **Ready**: Review account status, adjust quality or Dolby Atmos at any time,
+   verify the connection, sign out, or forget the local device identity.
 
-Native engine startup and code submission run in a single bounded background
-operation so the assistant can keep showing progress. Cancellation finishes
-cleaning up the previous attempt before accepting another. Apple's sign-in
-errors and numeric diagnostic codes are shown in the assistant; a verification
-field is displayed when the native engine actually requests a code.
+Passwords and two-factor codes are never written to disk or returned to the
+settings form.
 
-The native numbered step display requires a host with the generic setup-wizard
-renderer. Older hosts can show the same fields and actions as a regular form.
-The public Apple web bootstrap is discovered at connection time; this source
-does not depend on a third-party token service. A successful bootstrap check
-does not establish that browser authorization or authenticated playback works.
+## Features in 2.0.0
 
-The web credential is saved as `web-account.json` in this source's private
-data directory with mode 0600. Native session files remain in that directory's
-`session` subdirectory. Passwords and verification codes are never saved or
-returned to the settings form. No session is imported from another source.
+- **Single sign-in**: One Apple Account login handles both FairPlay playback
+  and personal catalog/library operations.
+- **Isolated FairPlay worker**: All `libhybris`/Bionic calls run inside a
+  dedicated `--fairplay-worker` child process (directly on Linux x86_64; inside
+  WSL2 over a private stdin/stdout pipe on Windows x86_64).
+- **Lossless, Hi-Res, Dolby Atmos, and AAC**:
+  - ALAC streams decrypt in memory (CBC-S) and decode into seekable PCM WAV
+    with exact bit depth and sample rate preserved.
+  - Dolby Atmos (`ec-3`) and AAC-LC streams repackage into clean seekable M4A
+    without misreporting lossless bit depth.
+  - Personal library uploads (`i.*`) without a catalog counterpart fall back to
+    `webPlayback` when available.
+  - Background worker warming and `preload` -> `play` ticket reuse minimize
+    first-track startup delay.
+- **Library and browsing**:
+  - Local SQLite WAL index (`library-<account>.sqlite3`) powering fast filtered
+    collection views (`All`, `Playlists`, `Songs`, `Albums`, `Artists`,
+    `Favorites`) with incremental, paced, view-prioritized sync and single-flight
+    API deduplication.
+  - Discovery tabs (`Home`, `Browse`, `Radio`, `Genres`), search with lossless
+    and Hi-Res filters, artist views, album related releases, synchronized TTML
+    lyrics, and `music.apple.com` / `applemusic://` link resolution.
+  - Separate favorite and library actions, playlist creation/copy/add, and
+    read-only playlist folder trees.
+  - On-demand 600x600 2x2 JPEG cover collages generated locally for custom
+    playlists without explicit artwork.
 
-## Current implementation
+## Build and verify
 
-Web recommendations preserve ordinary recommendation shelves and their server
-order. New releases, catalog search, personal playlists, artists, albums and
-lyrics use the web client. The library has separate paged views for songs,
-albums, artists and playlists; library membership does not imply a favorite.
-Imported songs without a playable catalog counterpart remain visible as
-unavailable. Favorites and library actions remain distinct.
+Prerequisites: Rust 1.90+, C compiler (`cc`), `zip`/`unzip`, and `readelf`.
 
-Playback uses the existing native FairPlay runtime and opaque local audio
-tickets. Audio delivery and format reporting stay on that path; the decoder
-measures the delivered resolution. This source does not substitute web playback
-for the native lossless stream.
+```bash
+cargo test --workspace --offline
+./tools/build-linux
+./tools/smoke-native dist/2.0.0-x86_64-unknown-linux-gnu --direct
+```
 
-Playlist and folder editing, station/video resource types and full visual
-parity are not included in this first implementation. Playlist folders are
-read-only. Those capabilities stay disabled until their operations are ready.
-Live double sign-in and listening require validation with the listener's account.
+`./tools/build-linux` builds the release binary, stages
+`dist/2.0.0-x86_64-unknown-linux-gnu/`, creates
+`dist/apple-music-source-2.0.0-linux-x86_64.zip`, enforces package size limits,
+verifies zero proprietary Apple `.so` binaries are packaged, and rejects any
+Linux ELF requiring `glibc` newer than `2.39`.
 
-## Build and check
+For Windows x86_64 (WSL2), build `plugin.exe` with `x86_64-pc-windows-msvc` and
+package it alongside the Linux worker ELF:
 
-The process follows SDK revision `76a4ad5`'s strict folder contract. It waits
-for `initialize` and requires absolute `data_dir` and `cache_dir` paths.
-Account state remains in `data_dir`; downloaded playback components and
-disposable engine runs live in `cache_dir`. Components kept by an earlier
-version may need downloading again. The package is found relative to its
-executable. No writable Linux mount name or working directory is assumed.
-The build bundles the native engine's non-glibc library dependencies in
-`runtime/native-libs`, including OpenSSL and curl, with their SHA-256 inventory.
-Set `NATIVE_LIBRARY_SYSROOT` to a compatible Linux runtime's `files` directory
-to select its library closure. Packaging rejects ELF files needing glibc newer
-than 2.39, and `abi.json` records the requirement of every packaged ELF.
+```bash
+./tools/build-windows --windows-bin /path/to/plugin.exe \
+  --linux-worker dist/2.0.0-x86_64-unknown-linux-gnu/plugin
+```
 
-Use Python 3.11 or later. Build the pinned native runtime in a disposable SDK
-checkout with `python3 tools/build-runtime /path/to/sdk`; its revision is
-recorded in `src/apple_music_plugin/engine.py`. Then use a Python environment
-with PyInstaller to run `python3 tools/build-native` and
-`python3 tools/package-zip`. The package excludes Apple's libraries.
+## License and credits
 
-Run `PYTHONPATH=src python3 -m unittest discover -s tests` for fixture tests.
-`python3 tools/probe-web-bootstrap` checks only Apple's public bootstrap and
-prints status and expiry without printing any token or using an account.
-`python3 tools/smoke-runtime` exercises an isolated engine without credentials
-or audio. Signed-in probes need an explicit isolated `PLUGIN_DATA_DIR`.
-
-## Credits and licence
-
-The native runtime and its local adaptations are preserved from Apple Music
-source. The runtime is based on
-[musickit-sdk-linux](https://github.com/silentone12725/musickit-sdk-linux) and
-[apple-music-linux](https://github.com/silentone12725/apple-music-linux) by
-SilentOne. Their notices remain in `NOTICE` and the runtime's licence files.
-
-The adapter is GPL-3.0-or-later. Apple's libraries retain their own licences
-and are not redistributed in the package. See `COPYING` and `NOTICE`.
+This plugin is licensed under `GPL-3.0-or-later`; see `COPYING` and `NOTICE`.
+Apple's proprietary Android binaries retain their own licenses and are never
+redistributed.

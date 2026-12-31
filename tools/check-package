@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Validates a staged plugin directory or ZIP archive:
+# 1. Fails if any of the 22 proprietary Apple Android .so libraries is bundled.
+# 2. Fails if required metadata, notices, libhybris-core.so, q.so, or stubs are missing.
+# 3. Fails if any Linux ELF requires GLIBC newer than 2.39.
+set -euo pipefail
+
+target="${1:?usage: tools/check-package <dir-or-zip>}"
+workdir=""
+cleanup() {
+  if [ -n "$workdir" ] && [ -d "$workdir" ]; then
+    rm -rf "$workdir"
+  fi
+}
+trap cleanup EXIT
+
+if [ -f "$target" ]; then
+  workdir="$(mktemp -d)"
+  unzip -q "$target" -d "$workdir"
+  root="$workdir"
+elif [ -d "$target" ]; then
+  root="$target"
+else
+  echo "error: target not found: $target" >&2
+  exit 1
+fi
+
+forbidden=(
+  libandroidappmusic.so libBlocksRuntime.so libc++_shared.so libc.so
+  libCoreADI.so libCoreFoundation.so libCoreFP.so libCoreLSKD.so
+  libcurl.so libdaapkit.so libdispatch.so libicudata_sv_apple.so
+  libicui18n_sv_apple.so libicuuc_sv_apple.so liblog.so libm.so
+  libmedialibrarycore.so libmediaplatform.so libstdc++.so
+  libstoreservicescore.so libxml2.so libz.so
+)
+
+for lib in "${forbidden[@]}"; do
+  if find "$root" -name "$lib" | grep -q .; then
+    echo "FAIL: forbidden Apple proprietary binary found in package: $lib" >&2
+    exit 1
+  fi
+done
+
+required=(
+  manifest.json
+  COPYING
+  NOTICE
+  runtime/libhybris-core.so
+  runtime/hybris-linker/q.so
+  runtime/fairplay-manifest.json
+  runtime/stubs/out/libandroid.so
+  runtime/stubs/out/libOpenSLES.so
+  runtime/stubs/out/libdl.so
+)
+
+for req in "${required[@]}"; do
+  if [ ! -f "$root/$req" ]; then
+    echo "FAIL: required file missing: $req" >&2
+    exit 1
+  fi
+done
+
+if command -v readelf >/dev/null 2>&1; then
+  while IFS= read -r -d '' file; do
+    if file "$file" 2>/dev/null | grep -q "ELF .* x86-64"; then
+      bad="$({ readelf -V "$file" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true; } | sort -u | awk -F_ '{split($2,v,"."); if (v[1] > 2 || (v[1] == 2 && v[2] > 39)) print $0}')"
+      if [ -n "$bad" ]; then
+        echo "FAIL: $file requires GLIBC > 2.39: $bad" >&2
+        exit 1
+      fi
+    fi
+  done < <(find "$root" -type f -print0)
+fi
+
+echo "OK: package verified ($target)"

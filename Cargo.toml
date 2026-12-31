@@ -1,0 +1,50 @@
+[workspace]
+members = [
+    ".",
+    "crates/am-api",
+    "crates/am-fairplay",
+    "crates/am-index",
+    "crates/am-stream",
+]
+resolver = "2"
+
+[package]
+name = "apple-music-source"
+description = "Apple Music native Rust process source plugin with isolated FairPlay worker"
+version = "2.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.90"
+publish = false
+
+[[bin]]
+name = "plugin"
+path = "src/main.rs"
+
+[lib]
+name = "apple_music_plugin"
+path = "src/lib.rs"
+
+[dependencies]
+am-api = { path = "crates/am-api" }
+am-fairplay = { path = "crates/am-fairplay" }
+am-index = { path = "crates/am-index" }
+am-stream = { path = "crates/am-stream" }
+base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+sha2 = "0.10"
+url = "2"
+log = "0.4"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

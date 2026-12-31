@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Smoke-test the packaged Apple Music (Lossless) process offline (direct or in Linux bwrap sandbox).
+
+Verifies JSON-RPC initialize, capabilities negotiation, Step 1 FairPlay wizard,
+link.resolve, unauthenticated error handling, reporting.status, and clean exit
+without signing in, downloading FairPlay libraries, or touching the network.
+"""
+import argparse
+import json
+import selectors
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("package", type=Path, help="Staged plugin directory (e.g. dist/2.0.0-x86_64-unknown-linux-gnu)")
+parser.add_argument("--direct", action="store_true", help="Run directly without bwrap")
+args = parser.parse_args()
+folder = args.package.resolve()
+
+with tempfile.TemporaryDirectory(prefix="apple-music-source-smoke-") as temporary:
+    data, cache = Path(temporary) / "data", Path(temporary) / "cache"
+    data.mkdir()
+    cache.mkdir()
+    if args.direct:
+        command = [str(folder / "plugin")]
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(data), "XDG_CACHE_HOME": str(cache)}
+    else:
+        command = [
+            "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--ro-bind", "/usr", "/usr",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        ]
+        for shared in [
+            "/etc/ssl", "/etc/ca-certificates", "/etc/pki", "/etc/resolv.conf",
+            "/etc/hosts", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
+        ]:
+            command += ["--ro-bind-try", shared, shared]
+        command += [
+            "--ro-bind", str(folder), "/plugin",
+            "--bind", str(data), "/data",
+            "--bind", str(cache), "/cache",
+            "--chdir", "/data", "--clearenv",
+            "--setenv", "PATH", "/usr/bin",
+            "--setenv", "HOME", "/data",
+            "--setenv", "XDG_CACHE_HOME", "/cache",
+            "--", "/usr/bin/prlimit", "--as=2147483648", "--nofile=256", "--core=0", "--", "/plugin/plugin",
+        ]
+        env = {}
+
+    started = time.monotonic()
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    serial = 0
+
+    def call(method, params=None):
+        global serial
+        serial += 1
+        req = {"jsonrpc": "2.0", "id": serial, "method": method, "params": params or {}}
+        process.stdin.write(json.dumps(req) + "\n")
+        process.stdin.flush()
+        if not selector.select(20):
+            raise AssertionError(f"Plugin did not answer {method} in time")
+        line = process.stdout.readline()
+        if not line:
+            raise AssertionError("Plugin exited early: " + process.stderr.read(2000))
+        answer = json.loads(line)
+        assert answer["id"] == serial
+        return answer
+
+    try:
+        folders = {"data_dir": str(data), "cache_dir": str(cache)} if args.direct else {"data_dir": "/data", "cache_dir": "/cache"}
+        init = call("initialize", {
+            "locale": "es-MX",
+            "playback_events": 1,
+            "network": {"enabled": False},
+            "features": {
+                "source_navigation": 1,
+                "collection_pages": 1,
+                "page_subtabs": 1,
+                "resolve_purpose": 1,
+            },
+            **folders,
+        })["result"]
+        latency = time.monotonic() - started
+        caps = init["capabilities"]
+        assert caps["source_name"] == "Apple Music"
+        assert caps["settings"] is True and caps["folder_edit"] is False and caps["stream_read"] == 1
+        assert caps["pages"] and caps["playlist_edit"] and caps["track_lyrics"] == 1
+        assert caps["source_navigation"][0]["ref"] == "library:all"
+
+        auth = call("auth.status")["result"]
+        assert not auth["signed_in"] and not auth["fairplay_ready"]
+
+        form = call("settings.open")["result"]
+        assert form["wizard"]["step"] == 1 and form["wizard"]["total"] == 4
+        assert form["wizard"]["id"] == "components"
+        assert form["wizard"]["steps"][0]["id"] == "components"
+        assert any(a["key"] == "install_components" for a in form["form"]["actions"])
+        assert any(a["key"] == "manual_setup" for a in form["form"]["actions"])
+        # Repeated open without state change keeps identical revision.
+        assert call("settings.open")["result"]["revision"] == form["revision"]
+
+        # Switch to manual fallback view and verify copyable command + folder picker.
+        manual = call("settings.submit", {"revision": form["revision"], "action": "manual_setup"})["result"]
+        assert manual["wizard"]["id"] == "manual"
+        assert manual["form"]["fields"][0]["control"]["type"] == "copy"
+        assert "libCoreFP.so" in manual["values"]["manual_command"]
+        assert manual["form"]["fields"][1]["control"]["type"] == "path"
+        assert manual["form"]["fields"][1]["control"]["directory"] is True
+
+        link = call("link.resolve", {"url": "https://music.apple.com/mx/album/test/1440857781?i=1440857921"})["result"]
+        assert link == {"kind": "track", "ref": "track:mx:1440857921"}
+        assert call("link.resolve", {"url": "https://example.org/other"})["result"] is None
+
+        err = call("search", {"text": "test"})["error"]
+        assert err["code"] == -32001
+
+        rep = call("reporting.status")["result"]
+        assert rep["queued"] == 0 and rep["host_supports_events"] is True
+
+        process.stdin.close()
+        rc = process.wait(timeout=20)
+        assert rc == 0, f"Unexpected exit code {rc}: {process.stderr.read(2000)}"
+        mode = "Direct process" if args.direct else "Native bwrap sandbox"
+        print(f"{mode} smoke passed in {latency:.3f}s; zero network/account/FairPlay download used.")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
