@@ -35,6 +35,47 @@ ROOT_FILES = [
 ]
 
 
+FORBIDDEN_APPLE_LIBS = {
+    "libandroidappmusic.so", "libBlocksRuntime.so", "libc++_shared.so", "libc.so",
+    "libCoreADI.so", "libCoreFoundation.so", "libCoreFP.so", "libCoreLSKD.so",
+    "libcurl.so", "libdaapkit.so", "libdispatch.so", "libicudata_sv_apple.so",
+    "libicui18n_sv_apple.so", "libicuuc_sv_apple.so", "liblog.so", "libm.so",
+    "libmedialibrarycore.so", "libmediaplatform.so", "libstdc++.so",
+    "libstoreservicescore.so", "libxml2.so", "libz.so",
+}
+REQUIRED_FILES = [
+    "manifest.json",
+    "COPYING",
+    "NOTICE",
+    "plugin.exe",
+    "runtime/fairplay-worker",
+    "runtime/libhybris-core.so",
+    "runtime/hybris-linker/q.so",
+    "runtime/fairplay-manifest.json",
+    "runtime/stubs/out/libandroid.so",
+    "runtime/stubs/out/libOpenSLES.so",
+    "runtime/stubs/out/libdl.so",
+]
+
+
+def verify_package_python(folder: pathlib.Path, archive: pathlib.Path):
+    for rel in REQUIRED_FILES:
+        if not (folder / rel).is_file():
+            raise SystemExit(f"FAIL: required file missing: {rel}")
+    for path in folder.rglob("*"):
+        if path.is_file() and path.name in FORBIDDEN_APPLE_LIBS:
+            raise SystemExit(f"FAIL: forbidden Apple proprietary binary found: {path.name}")
+    with zipfile.ZipFile(archive) as zf:
+        names = set(zf.namelist())
+        for rel in REQUIRED_FILES:
+            if rel not in names:
+                raise SystemExit(f"FAIL: required file missing from archive: {rel}")
+        for name in names:
+            if pathlib.PurePosixPath(name).name in FORBIDDEN_APPLE_LIBS:
+                raise SystemExit(f"FAIL: forbidden Apple proprietary binary found in archive: {name}")
+    print(f"OK: package verified ({archive})")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--windows-bin", type=pathlib.Path, required=True, help="Built Windows x86_64 plugin.exe")
@@ -98,8 +139,10 @@ def main():
         assert sum(i.file_size for i in infos) <= 64 * 1024 * 1024, "Host expanded package limit (64 MiB)"
         assert all(i.file_size <= 16 * 1024 * 1024 for i in infos), "Host single-file limit (16 MiB)"
 
-    subprocess.run(["bash", (ROOT / "tools/check-package").as_posix(), folder.as_posix()], cwd=ROOT, check=True)
-    subprocess.run(["bash", (ROOT / "tools/check-package").as_posix(), archive.as_posix()], cwd=ROOT, check=True)
+    verify_package_python(folder, archive)
+    if os.name != "nt":
+        subprocess.run(["bash", str(ROOT / "tools/check-package"), str(folder)], cwd=ROOT, check=True)
+        subprocess.run(["bash", str(ROOT / "tools/check-package"), str(archive)], cwd=ROOT, check=True)
 
     for path in (folder / "plugin.exe", worker_dst, archive):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()

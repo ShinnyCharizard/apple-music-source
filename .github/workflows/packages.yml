@@ -103,14 +103,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Assemble SHA256SUMS
+      - name: Verify both packages and assemble SHA256SUMS
         run: |
           python3 - <<'EOF'
-          import hashlib, pathlib
+          import hashlib, pathlib, subprocess
           root = pathlib.Path("artifacts")
           zips = sorted(root.rglob("apple-music-source-*.zip"))
           assert len(zips) >= 2, f"Expected Linux and Windows ZIPs, found {zips}"
@@ -120,6 +123,7 @@ jobs:
           for z in zips:
               dst = out / z.name
               dst.write_bytes(z.read_bytes())
+              subprocess.run(["bash", "tools/check-package", str(dst)], check=True)
               digest = hashlib.sha256(dst.read_bytes()).hexdigest()
               lines.append(f"{digest}  {dst.name}")
           (out / "SHA256SUMS").write_text("\n".join(sorted(lines, key=lambda l: l.split()[1])) + "\n")
