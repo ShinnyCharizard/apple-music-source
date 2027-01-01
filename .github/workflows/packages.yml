@@ -50,7 +50,6 @@ jobs:
           retention-days: 30
 
   windows:
-    needs: [linux]
     runs-on: windows-2022
     timeout-minutes: 45
     defaults:
@@ -75,17 +74,11 @@ jobs:
         run: |
           choco install nasm --no-progress -y
           echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: apple-music-linux-x86_64-${{ github.sha }}
-          path: linux-artifact
-      - name: Build and package Windows x86_64 plugin (experimental WSL)
+      - name: Build and package Windows x86_64 plugin (experimental)
         run: |
           cargo fetch --locked
           cargo build --locked --offline --release --target x86_64-pc-windows-msvc -p apple-music-source --bin plugin
-          worker="$(find linux-artifact -name plugin -type f | head -n 1)"
-          test -f "$worker"
-          python tools/build-windows --windows-bin target/x86_64-pc-windows-msvc/release/plugin.exe --linux-worker "$worker"
+          python tools/build-windows --windows-bin target/x86_64-pc-windows-msvc/release/plugin.exe
           sha256sum dist/apple-music-source-*-windows-x86_64.zip > dist/windows-x86_64.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -135,5 +128,5 @@ jobs:
         run: |
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "Apple Music (Lossless) ${TAG#v}" \
-            --notes "Packages for Linux x86_64 and experimental Windows x86_64 (WSL required)." \
+            --notes "Packages for Linux x86_64 and experimental Windows x86_64." \
             release/*.zip release/SHA256SUMS

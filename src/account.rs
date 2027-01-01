@@ -379,7 +379,7 @@ impl AccountManager {
                         false,
                     ));
                 }
-                PlatformSupport::LinuxNative | PlatformSupport::WindowsWsl2 { .. } => {
+                PlatformSupport::LinuxNative | PlatformSupport::WindowsNative => {
                     if manual_mode && !install_snap.running {
                         identity = "manual";
                         title = tr(
@@ -538,24 +538,10 @@ impl AccountManager {
                             } else {
                                 "pending"
                             };
-                            let env_line = match support {
-                                PlatformSupport::WindowsWsl2 { ref distro } => {
-                                    if es {
-                                        format!("WSL2 listo ({distro}, x86_64). ")
-                                    } else {
-                                        format!("WSL2 ready ({distro}, x86_64). ")
-                                    }
-                                }
-                                _ => String::new(),
-                            };
                             step_text = if es {
-                                format!(
-                                    "{env_line}1. Pulsa Descargar componentes FairPlay (~65 MiB, 22 archivos de Apple).\n2. Cada archivo se verifica por tamaño exacto y SHA-256; nunca se incluyen en el plugin.\n3. Si tu red bloquea la descarga, elige Descarga manual."
-                                )
+                                "1. Pulsa Descargar componentes FairPlay (~65 MiB, 22 archivos de Apple).\n2. Cada archivo se verifica por tamaño exacto y SHA-256; nunca se incluyen en el plugin.\n3. Si tu red bloquea la descarga, elige Descarga manual.".to_owned()
                             } else {
-                                format!(
-                                    "{env_line}1. Press Download FairPlay components (~65 MiB, 22 Apple files).\n2. Every file is verified by exact size and SHA-256; never bundled with this plugin.\n3. If your network blocks the download, choose Manual download."
-                                )
+                                "1. Press Download FairPlay components (~65 MiB, 22 Apple files).\n2. Every file is verified by exact size and SHA-256; never bundled with this plugin.\n3. If your network blocks the download, choose Manual download.".to_owned()
                             };
                             actions.push(action_btn(
                                 "install_components",

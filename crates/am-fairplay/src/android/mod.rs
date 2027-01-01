@@ -10,26 +10,42 @@ mod abi;
 mod apple;
 mod client;
 mod dns;
+#[cfg_attr(windows, path = "loader_windows.rs")]
 mod loader;
 mod recovery;
+#[cfg(windows)]
+pub mod windows;
 
 use crate::ffi::{self, AuthCallback, DrmConfig};
 use crate::lock;
 use apple::Apple;
 use client::Client;
 use loader::Android;
-use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_uint, c_ulong, c_void};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(unix)]
 unsafe extern "C" {
     /// guard.c: calls `body(ctx)`; 0 when it returned, 1 when Apple's code aborted in it.
     fn am_guarded_call(body: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> c_int;
 }
+
+/// Calls `body(ctx)`; false when Apple's code aborted in it.
+///
+/// # Safety
+/// As for `am_guarded_call`.
+#[cfg(unix)]
+unsafe fn call_guarded(body: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> bool {
+    // SAFETY: forwarded from the caller.
+    unsafe { am_guarded_call(body, ctx) == 0 }
+}
+
+#[cfg(windows)]
+use windows::call_guarded;
 
 /// Apple's code aborted (an uncaught C++ exception) inside a guarded call.
 #[derive(Debug)]
@@ -49,11 +65,13 @@ pub(crate) fn guarded<R, F: FnOnce() -> R>(f: F) -> Result<R, Aborted> {
         }
     }
 
+    #[cfg(windows)]
+    windows::commit_thread_stack();
     let mut state: State<F, R> = (Some(f), None);
     // SAFETY: body matches the state's types, and the state outlives the call.
-    let aborted = unsafe { am_guarded_call(body::<R, F>, (&raw mut state).cast()) } != 0;
+    let returned = unsafe { call_guarded(body::<R, F>, (&raw mut state).cast()) };
     match state.1 {
-        Some(Ok(r)) if !aborted => Ok(r),
+        Some(Ok(r)) if returned => Ok(r),
         Some(Err(panic)) => resume_unwind(panic),
         _ => Err(Aborted),
     }
@@ -129,6 +147,8 @@ pub(crate) fn client() -> Option<&'static Client> {
 
 /// Runs an `Api` entry point, turning a panic into `failed`: a panic must not unwind into C.
 fn boundary<R>(what: &str, failed: R, f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    windows::commit_thread_stack();
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
         log::error!("FairPlay {what} panicked");
         failed
@@ -142,8 +162,16 @@ unsafe fn borrow<'a>(s: *const c_char) -> Option<&'a CStr> {
     (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) })
 }
 
+#[cfg(unix)]
 fn path(s: &CStr) -> &Path {
-    Path::new(OsStr::from_bytes(s.to_bytes()))
+    use std::os::unix::ffi::OsStrExt;
+    Path::new(std::ffi::OsStr::from_bytes(s.to_bytes()))
+}
+
+/// Paths reach the API as UTF-8 (see `crate::path_bytes`).
+#[cfg(windows)]
+fn path(s: &CStr) -> &Path {
+    Path::new(s.to_str().unwrap_or_default())
 }
 
 /// The table `lib.rs` calls through: the same seam the tests fill with mocks.
@@ -368,7 +396,7 @@ unsafe extern "C" fn hybris_backend_decrypt(
 }
 
 /// The HLS playlist URL for track `adam`, or NULL. Free with `hybris_free_string`.
-unsafe extern "C" fn hybris_get_m3u8(adam: c_ulong) -> *mut c_char {
+unsafe extern "C" fn hybris_get_m3u8(adam: u64) -> *mut c_char {
     boundary("playlist", ptr::null_mut(), || {
         client()
             .and_then(|c| c.playlist(adam))

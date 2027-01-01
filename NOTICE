@@ -15,6 +15,13 @@ originally documented by musickit-sdk-linux
 apple-music-linux (https://github.com/silentone12725/apple-music-linux, MIT)
 by SilentOne.
 
+The Windows loader (`runtime/windows/libhybris-core.dll` and
+`runtime/windows/hybris-linker/q.so`) is built from libhybris-win
+(https://github.com/silentone12725/libhybris-win), a Windows port of libhybris
+under its upstream licences (Apache-2.0, BSD-3-Clause). The MinGW-w64 runtime
+DLLs beside it are GCC's libgcc and libstdc++ (GPL-3.0 with the GCC Runtime
+Library Exception) and winpthreads (MIT and BSD-3-Clause).
+
 Apple's proprietary Android binaries are never distributed in this repository
 or in any release archive. They are downloaded only upon explicit user action
 and retain their respective licenses; neither GPL-3.0-or-later nor MIT covers

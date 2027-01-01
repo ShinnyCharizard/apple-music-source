@@ -1,14 +1,14 @@
 //! Unsandboxed desktop companion (`--managed`) and host-relayed companion client.
 //!
-//! On Windows, process plugins run inside an AppContainer that cannot talk to the
-//! host's WSL service (`WslService`) or expose loopback ports to the player. The
+//! On Windows, process plugins run inside an AppContainer that cannot expose
+//! loopback ports to the player or run Apple's libraries. The
 //! same `plugin.exe` binary therefore also runs outside the sandbox in `--managed`
 //! mode as a desktop companion:
 //! - Prints one handshake line `{"protocol":1,"port":<u16>,"key":"<secret>"}\n`
 //!   on stdout immediately and exits cleanly when stdin closes.
 //! - Answers authenticated `POST /<single_word>` control calls relayed by the host
 //!   via `desktop.request`, using short-polled async jobs (`job_start`/`job_poll`)
-//!   so long WSL2 or Apple auth operations never exceed the host's 20 s relay cap.
+//!   so long install or Apple auth operations never exceed the host's 20 s relay cap.
 //! - Serves decrypted seekable audio directly on `GET/HEAD /stream/<token>` on the
 //!   exact companion loopback port, which the host's audio engine reads directly.
 
@@ -95,7 +95,7 @@ impl CompanionConfig {
         #[cfg(target_os = "windows")]
         {
             Some(Self::Error(
-                "The Windows desktop companion is required to access WSL. Reinstall the latest Windows plugin package.".into(),
+                "The Windows desktop companion is required for lossless playback. Reinstall the latest Windows plugin package.".into(),
             ))
         }
         #[cfg(not(target_os = "windows"))]
@@ -244,7 +244,7 @@ impl CompanionCore {
     }
 
     fn sync_pause_from_runtime(&self) {
-        let until = self.installer.read_wsl_signin_pause_until();
+        let until = self.installer.read_signin_pause_until();
         *self.pause_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
     }
 
@@ -252,14 +252,14 @@ impl CompanionCore {
         let platform = detect_platform_support();
         let ready = if matches!(
             platform,
-            PlatformSupport::LinuxNative | PlatformSupport::WindowsWsl2 { .. }
+            PlatformSupport::LinuxNative | PlatformSupport::WindowsNative
         ) {
             self.installer.is_ready()
         } else {
             false
         };
         if ready {
-            if !self.has_saved_session() && self.installer.has_wsl_session_ready() {
+            if !self.has_saved_session() && self.installer.has_session_ready() {
                 self.set_session_marker(true);
             }
             self.sync_pause_from_runtime();
@@ -645,7 +645,7 @@ impl CompanionCore {
             }
             "clear_pause" => {
                 *self.pause_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.installer.clear_wsl_signin_pause();
+                self.installer.clear_signin_pause();
                 self.supervisor.clear_sign_in_pause();
                 (200, json!({"ok": true}))
             }
@@ -715,7 +715,7 @@ impl CompanionServer {
             env_cache: Mutex::new(CachedEnv {
                 probed: false,
                 platform: PlatformSupport::Unsupported {
-                    reason: "Checking WSL environment…".into(),
+                    reason: "Checking FairPlay support…".into(),
                 },
                 ready: false,
                 was_installing: false,
@@ -822,7 +822,7 @@ pub fn run_managed(args: &[String]) -> ! {
     };
 
     // Print the single bounded handshake line immediately so the host's startup
-    // timeout (8 s) is never spent waiting on a cold WSL2 boot.
+    // timeout (8 s) is never spent waiting on the environment probe.
     let handshake = json!({
         "protocol": 1,
         "port": server.port(),
@@ -1381,9 +1381,7 @@ impl CompanionClient {
 fn platform_to_json(platform: &PlatformSupport) -> Value {
     match platform {
         PlatformSupport::LinuxNative => json!({"kind": "linux_native"}),
-        PlatformSupport::WindowsWsl2 { distro } => {
-            json!({"kind": "windows_wsl2", "distro": distro})
-        }
+        PlatformSupport::WindowsNative => json!({"kind": "windows_native"}),
         PlatformSupport::Unsupported { reason } => {
             json!({"kind": "unsupported", "reason": reason})
         }
@@ -1393,18 +1391,12 @@ fn platform_to_json(platform: &PlatformSupport) -> Value {
 fn platform_from_json(val: &Value) -> PlatformSupport {
     match val.get("kind").and_then(Value::as_str).unwrap_or("") {
         "linux_native" => PlatformSupport::LinuxNative,
-        "windows_wsl2" => PlatformSupport::WindowsWsl2 {
-            distro: val
-                .get("distro")
-                .and_then(Value::as_str)
-                .unwrap_or("Ubuntu")
-                .to_owned(),
-        },
+        "windows_native" => PlatformSupport::WindowsNative,
         _ => PlatformSupport::Unsupported {
             reason: val
                 .get("reason")
                 .and_then(Value::as_str)
-                .unwrap_or("WSL environment is unavailable.")
+                .unwrap_or("FairPlay is unavailable.")
                 .to_owned(),
         },
     }

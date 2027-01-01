@@ -1,5 +1,5 @@
 //! Bounded loopback HTTP server (`127.0.0.1:0`, `Accept-Ranges: bytes`) delivering
-//! decrypted seekable audio tickets to the host on both Linux and Windows (via WSL2 pipe).
+//! decrypted seekable audio tickets to the host on both Linux and Windows.
 //!
 //! Security and stability invariants:
 //! - Only opaque 32-byte random hex tickets cross the host boundary; never CDN URLs or tokens.
