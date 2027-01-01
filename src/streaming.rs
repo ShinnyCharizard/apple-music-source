@@ -302,6 +302,7 @@ pub(crate) fn build_format_json(opened: &OpenedWorkerStream) -> Value {
     let mut obj = json!({
         "codec": opened.codec,
         "source_codec": opened.codec,
+        "mime": opened.content_type,
         "rate": opened.sample_rate,
         "channels": opened.channels
     });
@@ -581,6 +582,7 @@ mod tests {
         });
         assert_eq!(alac["bits"], 24);
         assert_eq!(alac["source_codec"], "alac");
+        assert_eq!(alac["mime"], "audio/wav");
 
         let aac = build_format_json(&OpenedWorkerStream {
             stream_id: 2,
@@ -594,6 +596,7 @@ mod tests {
         });
         assert!(aac.get("bits").is_none());
         assert_eq!(aac["source_codec"], "aac");
+        assert_eq!(aac["mime"], "audio/mp4");
 
         let atmos = build_format_json(&OpenedWorkerStream {
             stream_id: 3,
@@ -607,5 +610,6 @@ mod tests {
         });
         assert!(atmos.get("bits").is_none());
         assert_eq!(atmos["source_codec"], "eac3");
+        assert_eq!(atmos["mime"], "audio/mp4");
     }
 }

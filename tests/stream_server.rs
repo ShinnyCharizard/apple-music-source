@@ -101,6 +101,7 @@ fn loopback_serves_ranged_alac_and_atmos_and_enforces_security_headers() {
         )
         .unwrap();
     assert_eq!(alac["format"]["codec"], "alac");
+    assert_eq!(alac["format"]["mime"], "audio/wav");
     assert_eq!(alac["format"]["bits"], 24);
     let alac_url = alac["url"].as_str().unwrap();
     let alac_path = alac_url.rsplit('/').next().unwrap();
@@ -127,6 +128,7 @@ fn loopback_serves_ranged_alac_and_atmos_and_enforces_security_headers() {
         )
         .unwrap();
     assert_eq!(atmos["format"]["codec"], "eac3");
+    assert_eq!(atmos["format"]["mime"], "audio/mp4");
     assert_eq!(atmos["format"]["channels"], 6);
     assert!(atmos["format"].get("bits").is_none());
     let atmos_path = atmos["url"].as_str().unwrap().rsplit('/').next().unwrap();
