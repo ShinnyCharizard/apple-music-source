@@ -150,7 +150,7 @@ fn call(service: &Service, output: &Mutex<std::io::Stdout>, message: &Value) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.get(1).map(String::as_str) == Some("--fairplay-worker") {
         apple_music_plugin::fairplay::worker::run(&args);
     }

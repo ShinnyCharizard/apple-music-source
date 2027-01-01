@@ -1,13 +1,10 @@
 //! Process supervisor for the isolated `--fairplay-worker` subprocess.
 //!
-//! Runs `current_exe() --fairplay-worker` directly on Linux, or `wsl.exe` on Windows.
+//! Runs `current_exe() --fairplay-worker` on Linux and Windows.
 //! A dedicated reader thread correlates replies by `id`, so `Status` and `CancelSignIn`
 //! stay responsive even while `SignIn` or `SubmitCode` waits on Apple's servers.
 
-use crate::fairplay::installer::{
-    detect_platform_support, profile_hash, to_wsl_path, wsl_exe_path, FairPlayInstaller,
-    PlatformSupport,
-};
+use crate::fairplay::installer::{detect_platform_support, FairPlayInstaller, PlatformSupport, HYBRIS_CORE};
 use crate::fairplay::protocol::{WorkerCommand, WorkerEvent, WorkerRequest, PROTOCOL_VERSION};
 use base64::Engine;
 use am_fairplay::{DrmAccount, DrmAuthStep, LosslessStatus};
@@ -22,9 +19,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "windows")]
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
-#[cfg(not(target_os = "windows"))]
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -285,18 +279,38 @@ impl FairPlaySupervisor {
         };
         if let Some(worker) = maybe_worker {
             let _ = self.send_on(&worker, WorkerCommand::ClearSignInPause, Duration::from_secs(5));
-        } else if cfg!(target_os = "windows") {
-            let _ = self.send(WorkerCommand::ClearSignInPause, Duration::from_secs(10));
         }
     }
 
     pub fn sign_out(&self, forget_device: bool) -> Result<(), String> {
         let scope = if forget_device { "device" } else { "account" }.to_owned();
         match self.send(WorkerCommand::SignOut { scope }, Duration::from_secs(25))? {
-            WorkerEvent::Ack { .. } => Ok(()),
-            WorkerEvent::Error { message, .. } => Err(message),
+            WorkerEvent::Ack { .. } => {
+                self.signed_out();
+                Ok(())
+            }
+            WorkerEvent::Error { message, .. } => {
+                // The worker holds the account database open, which on Windows blocks its
+                // deletion: end it, then finish the recorded request from here.
+                #[cfg(windows)]
+                {
+                    self.stop();
+                    let session = self.data_dir.join("session");
+                    if matches!(am_fairplay::finish_sign_out(&session), Ok(true)) {
+                        self.signed_out();
+                        return Ok(());
+                    }
+                }
+                Err(message)
+            }
             other => Err(format!("unexpected sign_out response: {other:?}")),
         }
+    }
+
+    /// A sign-in saved in WSL by an earlier version goes with the account.
+    fn signed_out(&self) {
+        #[cfg(windows)]
+        super::wsl_session::forget(&super::wsl_session::Wsl::system(), &self.data_dir);
     }
 
     pub fn get_account(&self) -> Result<DrmAccount, String> {
@@ -553,70 +567,24 @@ impl FairPlaySupervisor {
             .ok_or_else(|| "Plugin runtime directory is missing.".to_owned())?;
 
         match detect_platform_support() {
-            PlatformSupport::LinuxNative => {
+            PlatformSupport::LinuxNative | PlatformSupport::WindowsNative => {
                 let exe = std::env::current_exe()
                     .map_err(|e| format!("could not locate plugin executable: {e}"))?;
                 let session_dir = self.data_dir.join("session");
+                #[cfg(windows)]
+                super::wsl_session::import(&super::wsl_session::Wsl::system(), &self.data_dir);
                 Ok(LaunchSpec {
                     program: exe,
                     args: vec![
                         "--fairplay-worker".into(),
                         "--library".into(),
-                        runtime_dir.join("libhybris-core.so").display().to_string(),
+                        runtime_dir.join(HYBRIS_CORE).display().to_string(),
                         "--linker-dir".into(),
                         runtime_dir.join("hybris-linker").display().to_string(),
                         "--lib64-dir".into(),
                         self.installer.lib64_dir().display().to_string(),
                         "--session-dir".into(),
                         session_dir.display().to_string(),
-                    ],
-                })
-            }
-            PlatformSupport::WindowsWsl2 { distro } => {
-                let worker_elf = runtime_dir.join("fairplay-worker");
-                if !worker_elf.is_file() {
-                    return Err(format!(
-                        "Linux FairPlay worker binary is missing at {}.",
-                        worker_elf.display()
-                    ));
-                }
-                let hash = profile_hash(&self.data_dir);
-                let wsl_worker = to_wsl_path(&worker_elf);
-                let wsl_lib = to_wsl_path(&runtime_dir.join("libhybris-core.so"));
-                let wsl_linker = to_wsl_path(&runtime_dir.join("hybris-linker"));
-                // Write a pure-LF launcher script into data_dir so `wsl.exe -e sh <script> <args...>`
-                // passes zero quotes/newlines/shell metacharacters across Windows CreateProcessW,
-                // and copies the worker + hybris runtime onto fast WSL ext4 with proper +x bits.
-                let launch_script = self.data_dir.join("launch-worker.sh");
-                fs::create_dir_all(&self.data_dir)
-                    .map_err(|e| format!("could not create plugin data directory: {e}"))?;
-                let script_body = concat!(
-                    "set -eu\n",
-                    "H=\"${HOME:-}\"\n",
-                    "if [ -z \"$H\" ]; then H=\"$(getent passwd \"$(id -u)\" | cut -d: -f6)\"; fi\n",
-                    "RT=\"$H/.cache/apple-music-fairplay/$4/runtime\"\n",
-                    "SESS=\"$H/.local/share/apple-music-fairplay/$4/session\"\n",
-                    "mkdir -p \"$RT/hybris-linker\" \"$SESS\"\n",
-                    "cmp -s \"$1\" \"$RT/fairplay-worker\" 2>/dev/null || { cp -f \"$1\" \"$RT/.fairplay-worker.tmp\" && chmod 755 \"$RT/.fairplay-worker.tmp\" && mv -f \"$RT/.fairplay-worker.tmp\" \"$RT/fairplay-worker\"; }\n",
-                    "cmp -s \"$2\" \"$RT/libhybris-core.so\" 2>/dev/null || { cp -f \"$2\" \"$RT/.libhybris-core.so.tmp\" && chmod 644 \"$RT/.libhybris-core.so.tmp\" && mv -f \"$RT/.libhybris-core.so.tmp\" \"$RT/libhybris-core.so\"; }\n",
-                    "cmp -s \"$3/q.so\" \"$RT/hybris-linker/q.so\" 2>/dev/null || { cp -f \"$3/q.so\" \"$RT/hybris-linker/.q.so.tmp\" && chmod 644 \"$RT/hybris-linker/.q.so.tmp\" && mv -f \"$RT/hybris-linker/.q.so.tmp\" \"$RT/hybris-linker/q.so\"; }\n",
-                    "exec \"$RT/fairplay-worker\" --fairplay-worker --library \"$RT/libhybris-core.so\" --linker-dir \"$RT/hybris-linker\" --lib64-dir \"$H/.cache/apple-music-fairplay/$4/fairplay/rootfs/system/lib64\" --session-dir \"$SESS\"\n",
-                );
-                fs::write(&launch_script, script_body.as_bytes())
-                    .map_err(|e| format!("could not write WSL worker launcher script: {e}"))?;
-                let wsl_script = to_wsl_path(&launch_script);
-                Ok(LaunchSpec {
-                    program: wsl_exe_path(),
-                    args: vec![
-                        "-d".into(),
-                        distro,
-                        "-e".into(),
-                        "sh".into(),
-                        wsl_script,
-                        wsl_worker,
-                        wsl_lib,
-                        wsl_linker,
-                        hash,
                     ],
                 })
             }
@@ -658,6 +626,11 @@ impl FairPlaySupervisor {
                 .spawn(move || {
                     let reader = BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
+                        // libhybris-win reports every byte run its TLS rewriter left alone:
+                        // hundreds of lines that would push everything else out of the log.
+                        if line.starts_with("TLS-rewrite: ") {
+                            continue;
+                        }
                         append_worker_diag(&log_path, &line);
                     }
                 });

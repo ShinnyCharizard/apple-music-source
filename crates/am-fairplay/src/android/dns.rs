@@ -16,10 +16,15 @@
 //! The lists use Bionic's `struct addrinfo`, whose `ai_canonname` comes before `ai_addr`
 //! (glibc's is the other way round), and Bionic's flag and error values.
 
+#[cfg(windows)]
+mod winsock;
+
 use crate::lock;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int};
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
+#[cfg(unix)]
+use std::mem::zeroed;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::ptr;
 use std::sync::Mutex;
@@ -34,7 +39,7 @@ pub struct AddrInfo {
     ai_protocol: c_int,
     ai_addrlen: u32,
     ai_canonname: *mut c_char,
-    ai_addr: *mut libc::sockaddr,
+    ai_addr: *mut u8,
     ai_next: *mut AddrInfo,
 }
 
@@ -49,7 +54,13 @@ const PUBLIC_RESOLVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::ne
 const PUBLIC_WAIT: Duration = Duration::from_millis(800);
 const PUBLIC_GRACE: Duration = Duration::from_millis(50);
 
+/// Address families as Bionic (and Linux) number them, which Windows does not.
+const AF_INET: c_int = 2;
+const AF_INET6: c_int = 10;
+const SOCK_STREAM: c_int = 1;
+
 /// Bionic `AI_*` flags and their glibc values.
+#[cfg(unix)]
 const FLAGS: [(c_int, c_int); 7] = [
     (0x1, libc::AI_PASSIVE),
     (0x2, libc::AI_CANONNAME),
@@ -64,6 +75,7 @@ const BIONIC_EAI_MEMORY: c_int = 6;
 const BIONIC_EAI_NONAME: c_int = 8;
 const BIONIC_EAI_SYSTEM: c_int = 11;
 
+#[cfg(unix)]
 fn bionic_error(glibc: c_int) -> c_int {
     match glibc {
         -9 => 1, // glibc EAI_ADDRFAMILY (not in the libc crate)
@@ -109,7 +121,7 @@ pub(super) fn invalidate_reachability() {
 ///
 /// # Safety
 /// The arguments are those of `getaddrinfo(3)` with Bionic's `struct addrinfo`.
-pub unsafe extern "C" fn getaddrinfo(
+pub unsafe extern "sysv64" fn getaddrinfo(
     node: *const c_char,
     service: *const c_char,
     hints: *const AddrInfo,
@@ -155,7 +167,7 @@ pub unsafe extern "C" fn getaddrinfo(
 ///
 /// # Safety
 /// `ai` is NULL or a list [`getaddrinfo`] returned.
-pub unsafe extern "C" fn freeaddrinfo(mut ai: *mut AddrInfo) {
+pub unsafe extern "sysv64" fn freeaddrinfo(mut ai: *mut AddrInfo) {
     while !ai.is_null() {
         // SAFETY: a node this module allocated with calloc.
         let next = unsafe { (*ai).ai_next };
@@ -165,10 +177,14 @@ pub unsafe extern "C" fn freeaddrinfo(mut ai: *mut AddrInfo) {
     }
 }
 
+#[cfg(windows)]
+use winsock::{probe, resolve};
+
 /// The system resolver's answer, with Bionic hints translated.
 ///
 /// # Safety
 /// As for [`getaddrinfo`].
+#[cfg(unix)]
 unsafe fn resolve(
     node: *const c_char,
     service: *const c_char,
@@ -220,6 +236,7 @@ unsafe fn resolve(
 
 /// # Safety
 /// `sa` points at `len` bytes of a sockaddr.
+#[cfg(unix)]
 unsafe fn socket_addr(sa: *const libc::sockaddr, len: libc::socklen_t) -> Option<SocketAddr> {
     if sa.is_null() {
         return None;
@@ -247,7 +264,7 @@ unsafe fn socket_addr(sa: *const libc::sockaddr, len: libc::socklen_t) -> Option
 fn reorder(host: &str, mut entries: Vec<Entry>) -> Vec<Entry> {
     let streams = entries
         .iter()
-        .any(|e| e.socktype == libc::SOCK_STREAM || e.socktype == 0);
+        .any(|e| e.socktype == SOCK_STREAM || e.socktype == 0);
     if host.parse::<IpAddr>().is_ok() || !streams {
         return entries;
     }
@@ -321,7 +338,7 @@ fn verdict(host: &str, port: u16, entries: &[Entry], playback: bool) -> (Vec<IpA
         (PROBE_GRACE, None)
     };
     let (mut good, mut dead) = probe(&ips, port, grace, stop_after);
-    if good.is_empty() && entries.iter().any(|e| e.family == libc::AF_INET) {
+    if good.is_empty() && entries.iter().any(|e| e.family == AF_INET) {
         let more: Vec<IpAddr> = public_lookup(host)
             .into_iter()
             .map(IpAddr::V4)
@@ -364,6 +381,7 @@ fn remaining(deadline: Instant) -> Option<Duration> {
 /// Connects to every address at once. Returns those that connected, fastest first, and
 /// those that refused or timed out. Waits [`PROBE_WAIT`] at most, and `grace` for
 /// stragglers once one connected (stopping early if `stop_after` reachable IPs are found).
+#[cfg(unix)]
 fn probe(
     ips: &[IpAddr],
     port: u16,
@@ -439,35 +457,29 @@ fn probe(
     (good, dead)
 }
 
-/// Writes `addr` as a `sockaddr_in` or `sockaddr_in6` into zeroed storage at `dst` and
-/// returns its byte length.
-///
-/// # Safety
-/// `dst` points to at least `size_of::<libc::sockaddr_in>()` (IPv4) or
-/// `size_of::<libc::sockaddr_in6>()` (IPv6) properly aligned zeroed writable bytes.
-unsafe fn write_sockaddr(addr: SocketAddr, dst: *mut u8) -> usize {
+/// Bytes in Bionic's `sockaddr_in` and `sockaddr_in6`.
+fn sockaddr_len(addr: SocketAddr) -> usize {
+    if addr.is_ipv4() { 16 } else { 28 }
+}
+
+/// `addr` as Bionic lays out its sockaddr, padded to the larger of the two.
+fn sockaddr_bytes(addr: SocketAddr) -> [u8; 28] {
+    let mut out = [0u8; 28];
+    let family = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
+    out[..2].copy_from_slice(&(family as u16).to_ne_bytes());
+    out[2..4].copy_from_slice(&addr.port().to_be_bytes());
     match addr {
-        SocketAddr::V4(a) => {
-            // SAFETY: caller guarantees `dst` is aligned and sized for sockaddr_in.
-            let sin = unsafe { &mut *dst.cast::<libc::sockaddr_in>() };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = a.port().to_be();
-            sin.sin_addr.s_addr = u32::from(*a.ip()).to_be();
-            size_of::<libc::sockaddr_in>()
-        }
+        SocketAddr::V4(a) => out[4..8].copy_from_slice(&a.ip().octets()),
         SocketAddr::V6(a) => {
-            // SAFETY: caller guarantees `dst` is aligned and sized for sockaddr_in6.
-            let sin6 = unsafe { &mut *dst.cast::<libc::sockaddr_in6>() };
-            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin6.sin6_port = a.port().to_be();
-            sin6.sin6_addr.s6_addr = a.ip().octets();
-            sin6.sin6_scope_id = a.scope_id();
-            size_of::<libc::sockaddr_in6>()
+            out[8..24].copy_from_slice(&a.ip().octets());
+            out[24..28].copy_from_slice(&a.scope_id().to_ne_bytes());
         }
     }
+    out
 }
 
 /// A non-blocking socket with a connect to `addr` in progress, or None.
+#[cfg(unix)]
 fn start_connect(addr: SocketAddr) -> Option<c_int> {
     let family = if addr.is_ipv4() {
         libc::AF_INET
@@ -482,8 +494,10 @@ fn start_connect(addr: SocketAddr) -> Option<c_int> {
     }
     // SAFETY: zeroed sockaddr_storage, aligned and large enough for both v4 and v6.
     let mut storage: libc::sockaddr_storage = unsafe { zeroed() };
-    // SAFETY: sockaddr_storage is zeroed, aligned, and >= sockaddr_in6.
-    let len = unsafe { write_sockaddr(addr, (&raw mut storage).cast()) };
+    let bytes = sockaddr_bytes(addr);
+    let len = sockaddr_len(addr);
+    // SAFETY: the storage holds `len` bytes, and on Linux this is the kernel's layout.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), (&raw mut storage).cast(), len) };
     // SAFETY: our socket and a sockaddr of `len` bytes.
     let rc = unsafe { libc::connect(fd, (&raw const storage).cast(), len as libc::socklen_t) };
     let in_progress =
@@ -619,11 +633,7 @@ unsafe fn build(entries: &[Entry], canon: Option<*const c_char>, res: *mut *mut 
             Some(n) if i == 0 && !n.is_null() => unsafe { CStr::from_ptr(n) }.to_bytes_with_nul(),
             _ => &[],
         };
-        let addr_len = if e.addr.is_ipv4() {
-            size_of::<libc::sockaddr_in>()
-        } else {
-            size_of::<libc::sockaddr_in6>()
-        };
+        let addr_len = sockaddr_len(e.addr);
         let node_len = size_of::<AddrInfo>();
         // SAFETY: one zeroed block for the node, its sockaddr and its name.
         let block = unsafe { libc::calloc(1, node_len + addr_len + name.len()) }.cast::<u8>();
@@ -636,7 +646,7 @@ unsafe fn build(entries: &[Entry], canon: Option<*const c_char>, res: *mut *mut 
         // SAFETY: the block holds the node, then addr_len aligned zeroed bytes, then the name.
         unsafe {
             let sa = block.add(node_len);
-            write_sockaddr(e.addr, sa);
+            ptr::copy_nonoverlapping(sockaddr_bytes(e.addr).as_ptr(), sa, addr_len);
             let canonname = if name.is_empty() {
                 ptr::null_mut()
             } else {
@@ -651,7 +661,7 @@ unsafe fn build(entries: &[Entry], canon: Option<*const c_char>, res: *mut *mut 
                 ai_protocol: e.protocol,
                 ai_addrlen: addr_len as u32,
                 ai_canonname: canonname,
-                ai_addr: sa.cast(),
+                ai_addr: sa,
                 ai_next: ptr::null_mut(),
             });
             if tail.is_null() {
@@ -670,18 +680,16 @@ unsafe fn build(entries: &[Entry], canon: Option<*const c_char>, res: *mut *mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::mem::zeroed;
     use std::mem::offset_of;
     use std::net::TcpListener;
 
     fn tcp_entry(addr: SocketAddr) -> Entry {
         Entry {
-            family: if addr.is_ipv4() {
-                libc::AF_INET
-            } else {
-                libc::AF_INET6
-            },
-            socktype: libc::SOCK_STREAM,
-            protocol: libc::IPPROTO_TCP,
+            family: if addr.is_ipv4() { AF_INET } else { AF_INET6 },
+            socktype: SOCK_STREAM,
+            protocol: 6,
             addr,
         }
     }
@@ -758,14 +766,17 @@ mod tests {
         // SAFETY: zeroed AddrInfo is valid hints storage.
         let mut hints: AddrInfo = unsafe { zeroed() };
         hints.ai_flags = 0x4; // AI_NUMERICHOST
-        hints.ai_family = libc::AF_INET;
-        hints.ai_socktype = libc::SOCK_STREAM;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
         // SAFETY: valid strings, hints and out pointer.
         let rc = unsafe { getaddrinfo(c"127.0.0.1".as_ptr(), c"443".as_ptr(), &hints, &mut list) };
         assert_eq!(rc, 0);
         assert!(!list.is_null());
-        // SAFETY: the list just returned.
-        let addr = unsafe { socket_addr((*list).ai_addr, (*list).ai_addrlen) }.unwrap();
+        // SAFETY: the list just returned, an IPv4 node.
+        let bytes = unsafe { std::slice::from_raw_parts((*list).ai_addr, 16) };
+        let ip = Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]);
+        let addr = SocketAddr::new(ip.into(), u16::from_be_bytes([bytes[2], bytes[3]]));
+        assert_eq!(u16::from_ne_bytes([bytes[0], bytes[1]]), 2);
         assert_eq!(addr, "127.0.0.1:443".parse().unwrap());
         // SAFETY: freed once.
         unsafe { freeaddrinfo(list) };

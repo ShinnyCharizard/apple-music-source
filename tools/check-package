@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Validates a staged plugin directory or ZIP archive:
 # 1. Fails if any of the 22 proprietary Apple Android .so libraries is bundled.
-# 2. Fails if required metadata, notices, libhybris-core.so, q.so, or stubs are missing.
+# 2. Fails if required metadata, notices, the libhybris loader, q.so, or stubs are missing.
 # 3. Fails if any Linux ELF requires GLIBC newer than 2.39.
 set -euo pipefail
 
@@ -45,13 +45,17 @@ required=(
   manifest.json
   COPYING
   NOTICE
-  runtime/libhybris-core.so
   runtime/hybris-linker/q.so
   runtime/fairplay-manifest.json
   runtime/stubs/out/libandroid.so
   runtime/stubs/out/libOpenSLES.so
   runtime/stubs/out/libdl.so
 )
+if [ -f "$root/plugin.exe" ]; then
+  required+=(runtime/libhybris-core.dll runtime/libgcc_s_seh-1.dll runtime/libstdc++-6.dll runtime/libwinpthread-1.dll)
+else
+  required+=(runtime/libhybris-core.so)
+fi
 
 for req in "${required[@]}"; do
   if [ ! -f "$root/$req" ]; then

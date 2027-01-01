@@ -2,7 +2,9 @@
 //! the account (or device) files removed, then the consumed requests removed and the
 //! directory synced. A request left behind by a crash is completed before the next session.
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -218,8 +220,15 @@ fn write_durable(path: &Path, data: &[u8]) -> io::Result<()> {
     sync_dir(path.parent().unwrap_or(Path::new(".")))
 }
 
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+/// Windows cannot open a directory this way. The written file is still synced before its rename.
+#[cfg(windows)]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -245,7 +254,7 @@ mod tests {
             "IC-Info.sids",
             "fsi.pdat",
             "unrelated.txt",
-            "33f633bf6ac7d676168b84c3594a7941af2bec09",
+            "44f633bf6ac7d676168b84c3594a7941af2bec09",
         ] {
             fs::write(dir.join(name), b"x").unwrap();
         }
@@ -284,7 +293,7 @@ mod tests {
             "IC-Info.sids",
             "fsi.pdat",
             "unrelated.txt",
-            "33f633bf6ac7d676168b84c3594a7941af2bec09",
+            "44f633bf6ac7d676168b84c3594a7941af2bec09",
         ];
         for f in kept {
             assert!(exists(&t.0, f), "{f} removed");

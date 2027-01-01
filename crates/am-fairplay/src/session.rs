@@ -4,6 +4,7 @@
 use crate::Error;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -16,25 +17,65 @@ pub(crate) const SESSION_READY: &str = "session-ready";
 
 /// Creates `dir` (and parents) with private 0700 permissions.
 pub(crate) fn mkdir_private(dir: &Path) -> std::io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    // On Windows the profile directory's permissions are inherited.
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)
 }
+
+/// Options for a file only this user can read.
+fn private() -> OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
+}
+
+#[cfg(unix)]
+fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
+    File::open("/dev/urandom")?.read_exact(bytes)
+}
+
+#[cfg(windows)]
+fn random_bytes(bytes: &mut [u8]) -> std::io::Result<()> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(alg: *mut u8, buffer: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    let len = bytes.len() as u32;
+    // SAFETY: `bytes` holds `len` bytes; no algorithm handle with this flag.
+    let status = unsafe {
+        BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), len, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    };
+    if status < 0 {
+        return Err(std::io::Error::other("BCryptGenRandom failed"));
+    }
+    Ok(())
+}
+
+/// Where the lock's owner writes its pid. A Windows file lock also blocks reading the locked
+/// file, so there the pid goes beside it.
+const OWNER: &str = if cfg!(windows) { "session.pid" } else { "session.lock" };
 
 /// Takes the exclusive session lock: a non-blocking flock on
 /// `dir/session.lock` holding the owner's pid. Keep the file open to keep the lock.
 pub(crate) fn lock(dir: &Path) -> Result<File, Error> {
     mkdir_private(dir)?;
     let path = dir.join("session.lock");
-    let mut file = OpenOptions::new()
+    let mut file = private()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
         .open(&path)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            let pid = fs::read_to_string(&path)
+            let pid = fs::read_to_string(dir.join(OWNER))
                 .ok()
                 .and_then(|s| s.trim().parse().ok());
             return Err(Error::Busy { pid });
@@ -42,7 +83,11 @@ pub(crate) fn lock(dir: &Path) -> Result<File, Error> {
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     file.set_len(0)?;
-    writeln!(file, "{}", std::process::id())?;
+    if cfg!(windows) {
+        fs::write(dir.join(OWNER), format!("{}\n", std::process::id()))?;
+    } else {
+        writeln!(file, "{}", std::process::id())?;
+    }
     Ok(file)
 }
 
@@ -77,7 +122,7 @@ pub(crate) fn ensure_device_info(base_dir: &Path) -> Result<String, Error> {
         LEGACY_ANDROID_ID.to_owned()
     } else {
         let mut bytes = [0_u8; 8];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        random_bytes(&mut bytes)?;
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     };
     mkdir_private(base_dir)?;
@@ -91,11 +136,10 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
     let written = (|| {
-        let mut f = OpenOptions::new()
+        let mut f = private()
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
             .open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
@@ -172,7 +216,7 @@ mod tests {
         let t = TempDir::new("lock");
         let dir = t.0.join("files");
         let held = lock(&dir).unwrap();
-        let pid = fs::read_to_string(dir.join("session.lock")).unwrap();
+        let pid = fs::read_to_string(dir.join(OWNER)).unwrap();
         assert_eq!(pid, format!("{}\n", std::process::id()));
 
         // flock belongs to the open file description, so a second open conflicts in-process.

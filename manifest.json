@@ -5,7 +5,7 @@
   "api_version": 1,
   "kind": "source",
   "runtime": "process",
-  "description": "Apple Music with a single account sign-in, isolated FairPlay worker, ALAC Hi-Res lossless, Dolby Atmos (E-AC-3), AAC fallback, local library index, and 2x2 playlist covers. Linux x86_64 and experimental Windows x86_64 (WSL required); subscription required. Apple's Android FairPlay libraries are never distributed and download only on request.",
+  "description": "Apple Music with a single account sign-in, isolated FairPlay worker, ALAC Hi-Res lossless, Dolby Atmos (E-AC-3), AAC fallback, local library index, and 2x2 playlist covers. Linux x86_64 and experimental Windows x86_64; subscription required. Apple's Android FairPlay libraries are never distributed and download only on request.",
   "icon": "icon.svg",
   "folder_icon": "folder.svg",
   "author": "ShinnyCharizard",

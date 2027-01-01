@@ -18,9 +18,8 @@ use crate::types::{DecryptError, Paths, SampleDecryptor};
 use crate::{android, ffi, session, signin};
 
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fs::File;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -608,7 +607,7 @@ impl FairPlay {
     /// catalog's `enhancedHls` omits on many Hi-Res tracks). Safe from any thread. None while
     /// a sign-in runs ([`FfiLock`]).
     pub fn hls_url(self: &Arc<Self>, adam_id: &str) -> Option<String> {
-        let id: c_ulong = adam_id.parse().ok()?;
+        let id: u64 = adam_id.parse().ok()?;
         let get_m3u8 = self.api.hybris_get_m3u8?;
         let free_string = self.api.hybris_free_string?;
         // Acquire FfiLock before touching the reusable 8 MiB-stack worker: fails fast
@@ -972,7 +971,7 @@ fn init(
 }
 
 fn path_cstring(path: &Path, what: &'static str) -> Result<CString, Error> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Nul(what))
+    CString::new(crate::path_bytes(path)).map_err(|_| Error::Nul(what))
 }
 
 /// C string for logging; "" for NULL.

@@ -7,15 +7,19 @@ SQLite-backed library browsing, lyrics, and on-demand 2x2 playlist covers.
 
 Version 2.0.0 replaces the earlier Python/Go hybrid implementation under the
 same plugin ID (`io.github.shinnycharizard.apple-music`). Linux x86_64 (native
-and Flatpak with the same package) and experimental Windows x86_64 (WSL
-required) are supported. An active Apple Music subscription is required.
+and Flatpak with the same package) and experimental Windows x86_64 are
+supported. An active Apple Music subscription is required.
 
 ## Windows support (experimental)
 
-Windows x86_64 support is experimental and requires WSL. This plugin runs
-Apple's own FairPlay libraries inside WSL instead of circumventing DRM; other
-clients work around DRM directly, and this project deliberately stays away from
-those methods.
+Windows x86_64 support is experimental. It needs no WSL: the FairPlay worker is
+a native Windows process that loads Apple's own libraries with
+[libhybris-win](https://github.com/silentone12725/libhybris-win), so this plugin
+still runs Apple's FairPlay rather than circumventing DRM. It needs Windows 10
+version 1709 or later and a CPU with FSGSBASE.
+
+A sign-in saved in WSL by an earlier version is copied over the first time the
+worker starts, so upgrading does not sign you out.
 
 ## Connect your account
 
@@ -44,8 +48,8 @@ settings form.
 - **Single sign-in**: One Apple Account login handles both FairPlay playback
   and personal catalog/library operations.
 - **Isolated FairPlay worker**: All `libhybris`/Bionic calls run inside a
-  dedicated `--fairplay-worker` child process (directly on Linux x86_64; inside
-  WSL2 over a private stdin/stdout pipe on Windows x86_64).
+  dedicated `--fairplay-worker` child process over a private stdin/stdout pipe
+  (libhybris on Linux x86_64, libhybris-win on Windows x86_64).
 - **Lossless, Hi-Res, Dolby Atmos, and AAC**:
   - ALAC streams decrypt in memory (CBC-S) and decode into seekable PCM WAV
     with exact bit depth and sample rate preserved.
@@ -84,12 +88,11 @@ cargo test --workspace --offline
 verifies zero proprietary Apple `.so` binaries are packaged, and rejects any
 Linux ELF requiring `glibc` newer than `2.39`.
 
-For Windows x86_64 (WSL2), build `plugin.exe` with `x86_64-pc-windows-msvc` and
-package it alongside the Linux worker ELF:
+For Windows x86_64, build `plugin.exe` with `x86_64-pc-windows-msvc` and package
+it with the libhybris-win runtime in `runtime/windows/`:
 
 ```bash
-./tools/build-windows --windows-bin /path/to/plugin.exe \
-  --linux-worker dist/2.0.0-x86_64-unknown-linux-gnu/plugin
+./tools/build-windows --windows-bin /path/to/plugin.exe
 ```
 
 ## License and credits

@@ -1,4 +1,4 @@
-//! Isolated Linux `--fairplay-worker` subprocess entry point.
+//! Isolated `--fairplay-worker` subprocess entry point.
 //!
 //! Runs `am_fairplay::Account` in its own process so libhybris and Apple's
 //! Android `.so` libraries never enter the main plugin's address space.

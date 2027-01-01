@@ -2,7 +2,7 @@
 //!
 //! Apple's 22 Android `.so` files are never distributed in this repository or its
 //! packages. They are downloaded only after explicit user action into private plugin
-//! cache storage (`cache_dir` on Linux, or WSL2 ext4 on Windows).
+//! cache storage (`cache_dir`).
 
 use crate::fairplay::manifest::{FairPlayFile, FairPlayManifest, MAX_LIBRARY_BYTES};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ const CONCURRENCY: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformSupport {
     LinuxNative,
-    WindowsWsl2 { distro: String },
+    WindowsNative,
     Unsupported { reason: String },
 }
 
@@ -77,95 +77,18 @@ impl LibraryFetcher for ReqwestFetcher {
     }
 }
 
-/// Converts a Windows absolute path (`C:\dir\file` or `\\?\C:\dir\file`) into a WSL DrvFs path.
-pub fn to_wsl_path(win_path: &Path) -> String {
-    let raw = win_path.to_string_lossy();
-    let stripped = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-        .unwrap_or(&raw);
-    let bytes = stripped.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let rest = stripped[3..].replace('\\', "/");
-        format!("/mnt/{drive}/{rest}")
-    } else {
-        stripped.replace('\\', "/")
-    }
-}
-
-/// Decodes output from `wsl.exe`, handling UTF-16LE (with or without BOM) and UTF-8.
-pub fn clean_wsl_output(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units)
-            .replace(['\u{feff}', '\0'], "")
-            .trim()
-            .to_owned();
-    }
-    let looks_utf16le = bytes.len() >= 2
-        && bytes.len() % 2 == 0
-        && bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() > bytes.len() / 4;
-    if looks_utf16le {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units)
-            .replace(['\u{feff}', '\0'], "")
-            .trim()
-            .to_owned();
-    }
-    let utf8_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    String::from_utf8_lossy(utf8_bytes)
-        .replace(['\u{feff}', '\0'], "")
-        .trim()
-        .to_owned()
-}
-
-/// Returns the best `wsl.exe` executable path on Windows (Store WSL or System32 shim).
-pub fn wsl_exe_path() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        for candidate in [r"C:\Program Files\WSL\wsl.exe", r"C:\Windows\System32\wsl.exe"] {
-            let p = PathBuf::from(candidate);
-            if p.is_file() {
-                return p;
-            }
-        }
-    }
-    PathBuf::from("wsl.exe")
-}
-
-/// Returns true when a WSL distro name is a helper/container-engine VM rather than a user Linux distro.
-pub fn is_auxiliary_wsl_distro(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    lower.is_empty()
-        || lower.starts_with("docker-desktop")
-        || lower.starts_with("rancher-desktop")
-        || lower.starts_with("podman-machine")
-}
-
-/// Stable short hash identifying one profile directory inside WSL2.
-pub fn profile_hash(data_dir: &Path) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data_dir.to_string_lossy().as_bytes());
-    let digest = hasher.finalize();
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
+/// The loader library packaged in `runtime/`: libhybris, or its Windows port libhybris-win.
+pub const HYBRIS_CORE: &str = if cfg!(target_os = "windows") {
+    "libhybris-core.dll"
+} else {
+    "libhybris-core.so"
+};
 
 /// Locates the packaged `runtime/` directory next to the running binary (or in a dev checkout).
 pub fn resolve_runtime_dir() -> Option<PathBuf> {
     if let Ok(override_dir) = std::env::var("APPLE_MUSIC_RUNTIME_DIR") {
         let p = PathBuf::from(override_dir);
-        if p.join("libhybris-core.so").is_file() {
+        if p.join(HYBRIS_CORE).is_file() {
             return Some(p);
         }
     }
@@ -184,7 +107,7 @@ pub fn resolve_runtime_dir() -> Option<PathBuf> {
     }
     candidates
         .into_iter()
-        .find(|d| d.join("libhybris-core.so").is_file() && d.join("hybris-linker/q.so").is_file())
+        .find(|d| d.join(HYBRIS_CORE).is_file() && d.join("hybris-linker/q.so").is_file())
 }
 
 /// Detects whether this host supports running the FairPlay worker.
@@ -195,7 +118,10 @@ pub fn detect_platform_support() -> PlatformSupport {
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        detect_wsl2()
+        match am_fairplay::windows_supported() {
+            Ok(()) => PlatformSupport::WindowsNative,
+            Err(reason) => PlatformSupport::Unsupported { reason },
+        }
     }
     #[cfg(not(any(
         all(target_os = "linux", target_arch = "x86_64"),
@@ -203,99 +129,9 @@ pub fn detect_platform_support() -> PlatformSupport {
     )))]
     {
         PlatformSupport::Unsupported {
-            reason: "Apple Music FairPlay requires Linux x86_64 or Windows x86_64 with WSL2."
+            reason: "Apple Music FairPlay requires Linux x86_64 or Windows x86_64."
                 .into(),
         }
-    }
-}
-
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-fn detect_wsl2() -> PlatformSupport {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let wsl = wsl_exe_path();
-    let out = match Command::new(&wsl)
-        .args(["-l", "-q"])
-        .env("WSL_UTF8", "1")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) => {
-            return PlatformSupport::Unsupported {
-                reason: format!(
-                    "WSL was not found ({err}). Install WSL with an x86_64 Linux distribution (e.g. wsl --install -d Ubuntu)."
-                ),
-            };
-        }
-    };
-    if !out.status.success() {
-        let stderr = clean_wsl_output(&out.stderr);
-        let stdout = clean_wsl_output(&out.stdout);
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        let suffix = if detail.is_empty() {
-            format!("exit code {}", out.status.code().unwrap_or(-1))
-        } else {
-            detail.chars().take(160).collect()
-        };
-        return PlatformSupport::Unsupported {
-            reason: format!(
-                "WSL could not list Linux distributions ({suffix}). Ensure WSL is installed with an x86_64 distribution such as Ubuntu."
-            ),
-        };
-    }
-    let text = clean_wsl_output(&out.stdout);
-    let candidates: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !is_auxiliary_wsl_distro(line))
-        .map(str::to_owned)
-        .collect();
-    if candidates.is_empty() {
-        return PlatformSupport::Unsupported {
-            reason: "No Linux distribution is installed in WSL. Install Ubuntu or another x86_64 distro (wsl --install -d Ubuntu).".into(),
-        };
-    }
-
-    let mut last_reason = String::new();
-    for distro in candidates {
-        match Command::new(&wsl)
-            .args(["-d", &distro, "-e", "uname", "-m"])
-            .env("WSL_UTF8", "1")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            Ok(arch_out) if arch_out.status.success() => {
-                let arch = clean_wsl_output(&arch_out.stdout);
-                if arch == "x86_64" {
-                    return PlatformSupport::WindowsWsl2 { distro };
-                }
-                last_reason = format!(
-                    "WSL distribution {distro} reports architecture {arch}; x86_64 is required."
-                );
-            }
-            Ok(arch_out) => {
-                let detail = clean_wsl_output(&arch_out.stderr);
-                let brief: String = detail.chars().take(140).collect();
-                last_reason = if brief.is_empty() {
-                    format!("Could not start WSL distribution {distro}.")
-                } else {
-                    format!("Could not start WSL distribution {distro}: {brief}")
-                };
-            }
-            Err(err) => {
-                last_reason = format!("Could not query WSL distribution {distro}: {err}");
-            }
-        }
-    }
-    PlatformSupport::Unsupported {
-        reason: if last_reason.is_empty() {
-            "No x86_64 Linux distribution responded in WSL.".into()
-        } else {
-            last_reason
-        },
     }
 }
 
@@ -367,52 +203,27 @@ impl FairPlayInstaller {
         self.fairplay_root().join("rootfs/system/lib64")
     }
 
-    pub fn wsl_root_expr(&self) -> String {
-        format!(
-            "$HOME/.cache/apple-music-fairplay/{}/fairplay",
-            profile_hash(&self.data_dir)
-        )
-    }
-
     /// Re-verifies existing files in the plugin's cache directory and installs the
     /// 3 companion stubs if all 22 pinned Apple `.so` libraries match size + SHA-256.
     pub fn verify_existing_cache(&self) -> Result<(), String> {
         let _runtime_dir = self.runtime_dir.as_deref().ok_or_else(|| {
             "The plugin runtime directory (libhybris-core.so and q.so) is missing.".to_owned()
         })?;
-        #[cfg(target_os = "windows")]
-        {
-            if self.is_ready_wsl() {
+        let lib64 = self.lib64_dir();
+        if self.verify_all_pinned_in(&lib64).is_err() {
+            // Seamless upgrade from 1.1.x cache location (`fairplay/drm/rootfs/system/lib64`).
+            let legacy = self.cache_dir.join("fairplay").join("drm");
+            if self.import_from_directory(&legacy).is_ok() {
                 return Ok(());
             }
-            // Also check Win32 plugin cache directory in case the PowerShell command saved there.
-            let local_lib64 = self.lib64_dir();
-            if self.verify_all_pinned_in(&local_lib64).is_ok() {
-                return self.import_from_directory(&local_lib64);
-            }
-            return Err(
-                "No verified FairPlay files found yet. Run the manual command or choose the folder containing all 22 .so files."
-                    .into(),
-            );
+            self.verify_all_pinned_in(&lib64)?;
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let lib64 = self.lib64_dir();
-            if self.verify_all_pinned_in(&lib64).is_err() {
-                // Seamless upgrade from 1.1.x cache location (`fairplay/drm/rootfs/system/lib64`).
-                let legacy = self.cache_dir.join("fairplay").join("drm");
-                if self.import_from_directory(&legacy).is_ok() {
-                    return Ok(());
-                }
-                self.verify_all_pinned_in(&lib64)?;
-            }
-            ensure_private_tree(&self.fairplay_root(), &lib64)?;
-            install_stubs(_runtime_dir, &lib64, &self.manifest.stubs)?;
-            if !self.is_ready_local(&lib64) {
-                return Err("FairPlay verification did not pass after installing stubs.".into());
-            }
-            Ok(())
+        ensure_private_tree(&self.fairplay_root(), &lib64)?;
+        install_stubs(_runtime_dir, &lib64, &self.manifest.stubs)?;
+        if !self.is_ready_local(&lib64) {
+            return Err("FairPlay verification did not pass after installing stubs.".into());
         }
+        Ok(())
     }
 
     /// Fallback 2: validates all 22 pinned Apple `.so` libraries in a user-selected directory
@@ -430,9 +241,6 @@ impl FairPlayInstaller {
         })?;
         self.verify_all_pinned_in(&source_dir)?;
 
-        #[cfg(target_os = "windows")]
-        let dest = self.cache_dir.join("fairplay-staging").join("lib64");
-        #[cfg(not(target_os = "windows"))]
         let dest = self.lib64_dir();
 
         ensure_private_tree(&self.fairplay_root(), &dest)?;
@@ -454,16 +262,8 @@ impl FairPlayInstaller {
             }
         }
 
-        #[cfg(target_os = "windows")]
-        {
-            self.provision_staging_to_wsl(&dest)?;
-            let _ = fs::remove_dir_all(self.cache_dir.join("fairplay-staging"));
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            if !self.is_ready_local(&dest) {
-                return Err("FairPlay import verification failed.".into());
-            }
+        if !self.is_ready_local(&dest) {
+            return Err("FairPlay import verification failed.".into());
         }
         Ok(())
     }
@@ -532,19 +332,12 @@ impl FairPlayInstaller {
         let Some(runtime_dir) = &self.runtime_dir else {
             return false;
         };
-        if !runtime_dir.join("libhybris-core.so").is_file()
+        if !runtime_dir.join(HYBRIS_CORE).is_file()
             || !runtime_dir.join("hybris-linker/q.so").is_file()
         {
             return false;
         }
-        #[cfg(target_os = "windows")]
-        {
-            return self.is_ready_wsl();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.is_ready_local(&self.lib64_dir())
-        }
+        self.is_ready_local(&self.lib64_dir())
     }
 
     pub fn is_ready_local(&self, lib64: &Path) -> bool {
@@ -576,10 +369,7 @@ impl FairPlayInstaller {
         let mut snap = self.progress.lock().unwrap().clone();
         if !snap.running {
             snap.total_bytes = self.manifest.total_bytes();
-            #[cfg(not(target_os = "windows"))]
-            {
-                snap.done_bytes = self.installed_bytes_local(&self.lib64_dir());
-            }
+            snap.done_bytes = self.installed_bytes_local(&self.lib64_dir());
         }
         snap
     }
@@ -702,14 +492,7 @@ impl FairPlayInstaller {
     }
 
     fn run_install_blocking(&self) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            self.install_windows_wsl()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.install_into_local_dir(&self.lib64_dir())
-        }
+        self.install_into_local_dir(&self.lib64_dir())
     }
 
     fn download_one(
@@ -818,180 +601,21 @@ impl FairPlayInstaller {
         p.detail = detail.to_owned();
     }
 
-    #[cfg(target_os = "windows")]
-    fn is_ready_wsl(&self) -> bool {
-        let PlatformSupport::WindowsWsl2 { distro } = detect_platform_support() else {
-            return false;
-        };
-        let hash = profile_hash(&self.data_dir);
-        let mut script = String::from(
-            "set -eu\nH=\"${HOME:-}\"\nif [ -z \"$H\" ]; then H=\"$(getent passwd \"$(id -u)\" | cut -d: -f6)\"; fi\nDEST=\"$H/.cache/apple-music-fairplay/$1/fairplay/rootfs/system/lib64\"\n",
-        );
-        for entry in &self.manifest.files {
-            script.push_str(&format!("test -s \"$DEST/{0}\" || exit 1\n", entry.name));
-        }
-        for stub in &self.manifest.stubs {
-            script.push_str(&format!("test -s \"$DEST/{stub}\" || exit 1\n"));
-        }
-        script.push_str("echo READY\n");
-        let Ok(out) = run_wsl_script(&distro, &script, &[&hash]) else {
-            return false;
-        };
-        out.status.success() && clean_wsl_output(&out.stdout) == "READY"
-    }
-
-    /// Checks whether a saved FairPlay session marker already exists inside WSL2 ext4.
-    #[cfg(target_os = "windows")]
-    pub fn has_wsl_session_ready(&self) -> bool {
-        let PlatformSupport::WindowsWsl2 { distro } = detect_platform_support() else {
-            return false;
-        };
-        let hash = profile_hash(&self.data_dir);
-        let script = "set -eu\nH=\"${HOME:-}\"\nif [ -z \"$H\" ]; then H=\"$(getent passwd \"$(id -u)\" | cut -d: -f6)\"; fi\ntest -f \"$H/.local/share/apple-music-fairplay/$1/session/session-ready\" && echo YES\n";
-        let Ok(out) = run_wsl_script(&distro, script, &[&hash]) else {
-            return false;
-        };
-        out.status.success() && clean_wsl_output(&out.stdout) == "YES"
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    pub fn has_wsl_session_ready(&self) -> bool {
+    pub fn has_session_ready(&self) -> bool {
         self.data_dir.join("session/session-ready").is_file()
     }
 
-    /// Reads the `until` Unix timestamp from `signin-pause` inside WSL2 ext4 (or local session dir).
-    #[cfg(target_os = "windows")]
-    pub fn read_wsl_signin_pause_until(&self) -> Option<u64> {
-        let PlatformSupport::WindowsWsl2 { distro } = detect_platform_support() else {
-            return None;
-        };
-        let hash = profile_hash(&self.data_dir);
-        let script = concat!(
-            "set -eu\n",
-            "H=\"${HOME:-}\"\n",
-            "if [ -z \"$H\" ]; then H=\"$(getent passwd \"$(id -u)\" | cut -d: -f6)\"; fi\n",
-            "F=\"$H/.local/share/apple-music-fairplay/$1/session/signin-pause\"\n",
-            "if [ -f \"$F\" ]; then cat \"$F\"; fi\n",
-        );
-        let out = run_wsl_script(&distro, script, &[&hash]).ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = clean_wsl_output(&out.stdout);
-        let val: serde_json::Value = serde_json::from_str(&text).ok()?;
-        val.get("until").and_then(serde_json::Value::as_u64)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    pub fn read_wsl_signin_pause_until(&self) -> Option<u64> {
+    /// Reads the `until` Unix timestamp from `signin-pause`.
+    pub fn read_signin_pause_until(&self) -> Option<u64> {
         let text = fs::read_to_string(self.data_dir.join("session/signin-pause")).ok()?;
         let val: serde_json::Value = serde_json::from_str(&text).ok()?;
         val.get("until").and_then(serde_json::Value::as_u64)
     }
 
-    /// Removes `signin-pause` inside WSL2 ext4 (or local session dir) so a password-change retry works immediately.
-    #[cfg(target_os = "windows")]
-    pub fn clear_wsl_signin_pause(&self) {
-        let PlatformSupport::WindowsWsl2 { distro } = detect_platform_support() else {
-            return;
-        };
-        let hash = profile_hash(&self.data_dir);
-        let script = concat!(
-            "set -eu\n",
-            "H=\"${HOME:-}\"\n",
-            "if [ -z \"$H\" ]; then H=\"$(getent passwd \"$(id -u)\" | cut -d: -f6)\"; fi\n",
-            "rm -f \"$H/.local/share/apple-music-fairplay/$1/session/signin-pause\"\n",
-        );
-        let _ = run_wsl_script(&distro, script, &[&hash]);
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    pub fn clear_wsl_signin_pause(&self) {
+    /// Removes `signin-pause` so a password-change retry works immediately.
+    pub fn clear_signin_pause(&self) {
         let _ = fs::remove_file(self.data_dir.join("session/signin-pause"));
     }
-
-    /// Downloads and verifies all 22 `.so` files in Win32 Rust first, then copies the
-    /// verified files and stubs into WSL2 ext4 storage (never relying on `curl` in WSL2).
-    #[cfg(target_os = "windows")]
-    fn install_windows_wsl(&self) -> Result<(), String> {
-        let PlatformSupport::WindowsWsl2 { distro: _ } = detect_platform_support() else {
-            return Err("WSL2 with an x86_64 Linux distribution is required on Windows.".into());
-        };
-        let staging = self.cache_dir.join("fairplay-staging").join("lib64");
-        let result = self.install_into_local_dir(&staging);
-        if let Err(err) = result {
-            let _ = fs::remove_dir_all(self.cache_dir.join("fairplay-staging"));
-            return Err(err);
-        }
-        let prov = self.provision_staging_to_wsl(&staging);
-        let _ = fs::remove_dir_all(self.cache_dir.join("fairplay-staging"));
-        prov
-    }
-
-    #[cfg(target_os = "windows")]
-    fn provision_staging_to_wsl(&self, staging: &Path) -> Result<(), String> {
-        let PlatformSupport::WindowsWsl2 { distro } = detect_platform_support() else {
-            return Err("WSL2 with an x86_64 Linux distribution is required on Windows.".into());
-        };
-        self.set_progress(
-            self.manifest.total_bytes(),
-            "",
-            "Provisioning verified libraries into WSL2",
-        );
-        let hash = profile_hash(&self.data_dir);
-        let staging_wsl = to_wsl_path(staging);
-        let script = concat!(
-            "set -eu\n",
-            "H=\"${HOME:-}\"\n",
-            "if [ -z \"$H\" ]; then H=\"$(getent passwd \"$(id -u)\" | cut -d: -f6)\"; fi\n",
-            "DEST=\"$H/.cache/apple-music-fairplay/$1/fairplay/rootfs/system/lib64\"\n",
-            "mkdir -p \"$DEST\"\n",
-            "cp -f \"$2\"/*.so \"$DEST/\"\n",
-            "chmod 644 \"$DEST\"/*.so\n",
-        );
-        let out = run_wsl_script(&distro, script, &[&hash, &staging_wsl])
-            .map_err(|e| format!("could not provision libraries into WSL2: {e}"))?;
-        if !out.status.success() {
-            let stderr = clean_wsl_output(&out.stderr);
-            let stdout = clean_wsl_output(&out.stdout);
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(format!("WSL2 provisioning failed: {detail}"));
-        }
-        Ok(())
-    }
-}
-
-/// Runs a POSIX `sh` script inside WSL via `-e sh -s -- <args...>` with the script
-/// delivered over stdin, completely avoiding Windows `CreateProcessW` / outer-shell quoting bugs.
-#[cfg(target_os = "windows")]
-fn run_wsl_script(
-    distro: &str,
-    script: &str,
-    args: &[&str],
-) -> Result<std::process::Output, String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let mut cmd = Command::new(wsl_exe_path());
-    cmd.args(["-d", distro, "-e", "sh", "-s", "--"])
-        .args(args)
-        .env("WSL_UTF8", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not run wsl.exe: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| format!("could not send script to WSL: {e}"))?;
-    }
-    child
-        .wait_with_output()
-        .map_err(|e| format!("could not wait for WSL command: {e}"))
 }
 
 fn locate_libs_dir(base: &Path, files: &[FairPlayFile]) -> Option<PathBuf> {
@@ -1176,7 +800,7 @@ mod tests {
         let rt = dir.join("runtime");
         fs::create_dir_all(rt.join("hybris-linker")).unwrap();
         fs::create_dir_all(rt.join("stubs/out")).unwrap();
-        fs::write(rt.join("libhybris-core.so"), b"hybris").unwrap();
+        fs::write(rt.join(HYBRIS_CORE), b"hybris").unwrap();
         fs::write(rt.join("hybris-linker/q.so"), b"linker").unwrap();
         for stub in ["libandroid.so", "libOpenSLES.so", "libdl.so"] {
             fs::write(rt.join("stubs/out").join(stub), b"stub").unwrap();
@@ -1238,38 +862,6 @@ mod tests {
         assert!(err.contains("SHA-256"), "{err}");
         assert!(!installer.lib64_dir().join(&victim).exists());
         assert!(!installer.lib64_dir().join(format!(".{victim}.part")).exists());
-    }
-
-    #[test]
-    fn converts_windows_paths_to_wsl() {
-        assert_eq!(
-            to_wsl_path(Path::new(r"C:\Users\alice\AppData\Local\Player")),
-            "/mnt/c/Users/alice/AppData/Local/Player"
-        );
-        assert_eq!(
-            to_wsl_path(Path::new(r"\\?\C:\Users\alice\AppData\Local\Player")),
-            "/mnt/c/Users/alice/AppData/Local/Player"
-        );
-    }
-
-    #[test]
-    fn decodes_wsl_utf16le_bom_and_utf8_outputs() {
-        let mut with_bom = vec![0xFFu8, 0xFE];
-        for ch in "Ubuntu-24.04\r\n".encode_utf16() {
-            with_bom.extend_from_slice(&ch.to_le_bytes());
-        }
-        assert_eq!(clean_wsl_output(&with_bom), "Ubuntu-24.04");
-
-        let mut no_bom = Vec::new();
-        for ch in "Ubuntu\r\n".encode_utf16() {
-            no_bom.extend_from_slice(&ch.to_le_bytes());
-        }
-        assert_eq!(clean_wsl_output(&no_bom), "Ubuntu");
-
-        assert_eq!(clean_wsl_output(b"\xEF\xBB\xBFx86_64\n"), "x86_64");
-        assert_eq!(clean_wsl_output(b"READY\r\n"), "READY");
-        assert!(is_auxiliary_wsl_distro("docker-desktop-data"));
-        assert!(!is_auxiliary_wsl_distro("Ubuntu"));
     }
 
     #[test]

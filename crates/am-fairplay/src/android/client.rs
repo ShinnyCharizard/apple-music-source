@@ -7,9 +7,8 @@ use super::abi::{
 use super::apple::Apple;
 use super::{guarded, recovery};
 use crate::{PREFETCH_KEY, lock};
-use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -599,7 +598,7 @@ impl Client {
             .map(|b| cstring(&b, "request body"))
             .transpose()?
             .map(|b| {
-                let len = b.as_bytes().len() as c_ulong;
+                let len = b.as_bytes().len() as u64;
                 (b.into_raw(), len)
             });
 
@@ -770,7 +769,7 @@ impl Client {
     /// The device-authenticated HLS master playlist URL for `adam`.
     /// Falls back from download/purchase to lease playlist, and refreshes a silently
     /// expired lease once before giving up.
-    pub fn playlist(&self, adam: c_ulong) -> Option<String> {
+    pub fn playlist(&self, adam: u64) -> Option<String> {
         if adam == 0 || !self.ready("playlist") {
             return None;
         }
@@ -794,7 +793,7 @@ impl Client {
         None
     }
 
-    fn lease_playlist(&self, adam: c_ulong) -> Option<String> {
+    fn lease_playlist(&self, adam: u64) -> Option<String> {
         let a = self.apple;
         let hls = s(c"HLS");
         // The flavor list exactly as Apple's own callers have always built it: begin at the
@@ -826,7 +825,7 @@ impl Client {
         .flatten()
     }
 
-    fn purchase_playlist(&self, adam: c_ulong) -> Option<String> {
+    fn purchase_playlist(&self, adam: u64) -> Option<String> {
         let a = self.apple;
         let bag_key = s(c"subDownload");
         let params = CString::new(format!(
@@ -986,9 +985,25 @@ fn downloads_allowed(status: &StdVector) -> bool {
     matches!(state, 2 | 3)
 }
 
+#[cfg(unix)]
+fn apple_path(path: &Path) -> Vec<u8> {
+    crate::path_bytes(path).to_vec()
+}
+
+/// Android code takes `C:\dir` for a relative path. `/C:/dir` is absolute to it, and
+/// libhybris-win drops the leading slash again before it opens the file.
+#[cfg(windows)]
+fn apple_path(path: &Path) -> Vec<u8> {
+    let path = String::from_utf8_lossy(crate::path_bytes(path)).replace('\\', "/");
+    match path.as_bytes() {
+        [_, b':', ..] => format!("/{path}").into_bytes(),
+        _ => path.into_bytes(),
+    }
+}
+
 fn request_context(a: &Apple, base_dir: &Path, fields: &[CString]) -> Result<SharedPtr, String> {
     let dir_cstr = |p: &Path| {
-        CString::new(p.as_os_str().as_bytes())
+        CString::new(apple_path(p))
             .map_err(|_| "the session directory contains a NUL byte".to_owned())
     };
     let (mpl_db_c, base_c) = (dir_cstr(&base_dir.join("mpl_db"))?, dir_cstr(base_dir)?);
@@ -1091,7 +1106,7 @@ fn ask_code() -> Vec<u8> {
 
 /// Apple asks for the account (or a verification code). Answers with the sign-in in
 /// progress; without one, cancels, so an expired session never resubmits an old password.
-unsafe extern "C" fn on_credentials(request: *mut SharedPtr, _handler: *mut SharedPtr) {
+unsafe extern "sysv64" fn on_credentials(request: *mut SharedPtr, _handler: *mut SharedPtr) {
     let Some(&a) = APPLE.get() else { return };
     // SAFETY: Apple passes a live CredentialsRequest.
     let request = unsafe { (*request).obj };
@@ -1167,7 +1182,7 @@ unsafe extern "C" fn on_credentials(request: *mut SharedPtr, _handler: *mut Shar
 
 /// Apple raises a dialog. "Sign In" picks "Use Existing Apple ID"; anything else takes its
 /// first button ("Not Now" for concurrent-stream dialogs), and is kept for the error text.
-unsafe extern "C" fn on_dialog(id: i64, dialog: *mut SharedPtr, _handler: *mut SharedPtr) {
+unsafe extern "sysv64" fn on_dialog(id: i64, dialog: *mut SharedPtr, _handler: *mut SharedPtr) {
     let Some(&a) = APPLE.get() else { return };
     // SAFETY: Apple passes a live ProtocolDialog.
     let dialog = unsafe { (*dialog).obj };
@@ -1227,7 +1242,7 @@ unsafe extern "C" fn on_dialog(id: i64, dialog: *mut SharedPtr, _handler: *mut S
 }
 
 /// `std::function<void(const int&)>`: the lease ended. Must return at once.
-unsafe extern "C" fn on_lease_ended(_: *mut Callable, code: *const c_int) {
+unsafe extern "sysv64" fn on_lease_ended(_: *mut Callable, code: *const c_int) {
     // SAFETY: Apple passes the code by reference.
     let code = if code.is_null() { -1 } else { unsafe { *code } };
     recovery::lease_ended(code);
@@ -1235,7 +1250,7 @@ unsafe extern "C" fn on_lease_ended(_: *mut Callable, code: *const c_int) {
 
 /// `std::function<void(const shared_ptr<StoreErrorCondition>&)>`: playback failed. Must
 /// return at once.
-unsafe extern "C" fn on_playback_failed(_: *mut Callable, _error: *const SharedPtr) {
+unsafe extern "sysv64" fn on_playback_failed(_: *mut Callable, _error: *const SharedPtr) {
     recovery::playback_failed();
 }
 

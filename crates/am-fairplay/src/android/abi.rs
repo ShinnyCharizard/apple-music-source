@@ -1,6 +1,6 @@
 //! The C++ objects Apple's libraries take and return, laid out as Android's libc++
 //! (`std::__ndk1`, x86-64) lays them out. Apple's functions are called with the SysV ABI,
-//! which is `extern "C"` on Linux x86-64.
+//! which is `extern "sysv64"` on every host.
 
 use std::ffi::{CStr, c_int, c_void};
 use std::marker::PhantomData;
@@ -187,16 +187,16 @@ pub unsafe fn read_string(s: *const StdString<'_>) -> String {
 /// calls it: through the object's first word.
 #[repr(C)]
 pub struct CallableVTable {
-    pub destructor: unsafe extern "C" fn(*mut Callable),
-    pub deleting_destructor: unsafe extern "C" fn(*mut Callable),
-    pub clone: unsafe extern "C" fn(*const Callable) -> *mut Callable,
-    pub clone_into: unsafe extern "C" fn(*const Callable, *mut Callable),
-    pub destroy: unsafe extern "C" fn(*mut Callable),
-    pub destroy_deallocate: unsafe extern "C" fn(*mut Callable),
+    pub destructor: unsafe extern "sysv64" fn(*mut Callable),
+    pub deleting_destructor: unsafe extern "sysv64" fn(*mut Callable),
+    pub clone: unsafe extern "sysv64" fn(*const Callable) -> *mut Callable,
+    pub clone_into: unsafe extern "sysv64" fn(*const Callable, *mut Callable),
+    pub destroy: unsafe extern "sysv64" fn(*mut Callable),
+    pub destroy_deallocate: unsafe extern "sysv64" fn(*mut Callable),
     /// `operator()`: `this`, then each argument by reference.
     pub invoke: *const c_void,
-    pub target: unsafe extern "C" fn(*const Callable, *const c_void) -> *const c_void,
-    pub target_type: unsafe extern "C" fn(*const Callable) -> *const c_void,
+    pub target: unsafe extern "sysv64" fn(*const Callable, *const c_void) -> *const c_void,
+    pub target_type: unsafe extern "sysv64" fn(*const Callable) -> *const c_void,
 }
 
 // SAFETY: a table of function pointers, never written after construction.
@@ -228,28 +228,28 @@ impl StdFunction {
     }
 }
 
-unsafe extern "C" fn callable_noop(_: *mut Callable) {}
+unsafe extern "sysv64" fn callable_noop(_: *mut Callable) {}
 
-unsafe extern "C" fn callable_free(this: *mut Callable) {
+unsafe extern "sysv64" fn callable_free(this: *mut Callable) {
     // SAFETY: every Callable not inside a buffer came from Box::new in `leaked` or `clone`.
     drop(unsafe { Box::from_raw(this) });
 }
 
-unsafe extern "C" fn callable_clone(this: *const Callable) -> *mut Callable {
+unsafe extern "sysv64" fn callable_clone(this: *const Callable) -> *mut Callable {
     // SAFETY: `this` is a live Callable.
     Box::into_raw(Box::new(unsafe { *this }))
 }
 
-unsafe extern "C" fn callable_clone_into(this: *const Callable, dest: *mut Callable) {
+unsafe extern "sysv64" fn callable_clone_into(this: *const Callable, dest: *mut Callable) {
     // SAFETY: `dest` is a function's 32-byte buffer, big and aligned enough for a Callable.
     unsafe { dest.write(*this) }
 }
 
-unsafe extern "C" fn callable_no_target(_: *const Callable, _: *const c_void) -> *const c_void {
+unsafe extern "sysv64" fn callable_no_target(_: *const Callable, _: *const c_void) -> *const c_void {
     ptr::null()
 }
 
-unsafe extern "C" fn callable_no_type(_: *const Callable) -> *const c_void {
+unsafe extern "sysv64" fn callable_no_type(_: *const Callable) -> *const c_void {
     ptr::null()
 }
 
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn a_cloned_callable_keeps_its_vtable() {
-        unsafe extern "C" fn invoke(_: *mut Callable) {}
+        unsafe extern "sysv64" fn invoke(_: *mut Callable) {}
         static VT: CallableVTable = CallableVTable::new(invoke as *const c_void);
         let f = StdFunction::leaked(&VT);
         // SAFETY: the callable is live; clone and destroy_deallocate pair up.

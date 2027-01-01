@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Package Apple Music (Lossless) for Windows x86_64 (`plugin.exe` + WSL2 Linux ELF `runtime/fairplay-worker`).
+"""Package Apple Music (Lossless) for Windows x86_64: `plugin.exe` and the libhybris-win runtime.
 
 Usage:
-  tools/build-windows --windows-bin /path/to/plugin.exe [--linux-worker /path/to/plugin]
+  tools/build-windows --windows-bin /path/to/plugin.exe
 """
 import argparse
 import hashlib
@@ -18,12 +18,18 @@ MANIFEST = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
 TRIPLE = "x86_64-pc-windows-msvc"
 
 RUNTIME_FILES = [
-    "runtime/libhybris-core.so",
-    "runtime/hybris-linker/q.so",
     "runtime/fairplay-manifest.json",
     "runtime/stubs/out/libandroid.so",
     "runtime/stubs/out/libOpenSLES.so",
     "runtime/stubs/out/libdl.so",
+]
+# libhybris-win and the MinGW runtime it links, laid out as runtime/ expects them.
+HYBRIS_FILES = [
+    "libhybris-core.dll",
+    "hybris-linker/q.so",
+    "libgcc_s_seh-1.dll",
+    "libstdc++-6.dll",
+    "libwinpthread-1.dll",
 ]
 ROOT_FILES = [
     "manifest.json",
@@ -48,13 +54,8 @@ REQUIRED_FILES = [
     "COPYING",
     "NOTICE",
     "plugin.exe",
-    "runtime/fairplay-worker",
-    "runtime/libhybris-core.so",
-    "runtime/hybris-linker/q.so",
-    "runtime/fairplay-manifest.json",
-    "runtime/stubs/out/libandroid.so",
-    "runtime/stubs/out/libOpenSLES.so",
-    "runtime/stubs/out/libdl.so",
+    *[f"runtime/{name}" for name in HYBRIS_FILES],
+    *RUNTIME_FILES,
 ]
 
 
@@ -79,21 +80,11 @@ def verify_package_python(folder: pathlib.Path, archive: pathlib.Path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--windows-bin", type=pathlib.Path, required=True, help="Built Windows x86_64 plugin.exe")
-    parser.add_argument(
-        "--linux-worker",
-        type=pathlib.Path,
-        default=ROOT / "dist" / f'{MANIFEST["version"]}-x86_64-unknown-linux-gnu' / "plugin",
-        help="Built Linux x86_64 ELF worker binary (packaged as runtime/fairplay-worker)",
-    )
     args = parser.parse_args()
 
     win_bin = args.windows_bin.resolve()
-    linux_worker = args.linux_worker.resolve()
     if not win_bin.is_file():
         raise SystemExit(f"Windows plugin.exe not found: {win_bin}")
-    if not linux_worker.is_file():
-        raise SystemExit(f"Linux fairplay-worker ELF not found: {linux_worker} (run tools/build-linux first)")
-
     version = MANIFEST["version"]
     folder = ROOT / "dist" / f"{version}-{TRIPLE}"
     if folder.exists():
@@ -101,11 +92,6 @@ def main():
     folder.mkdir(parents=True)
 
     shutil.copy2(win_bin, folder / "plugin.exe")
-    worker_dst = folder / "runtime" / "fairplay-worker"
-    worker_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(linux_worker, worker_dst)
-    os.chmod(worker_dst, 0o755)
-
     for rel in ROOT_FILES + RUNTIME_FILES:
         src = ROOT / rel
         if not src.is_file():
@@ -114,8 +100,13 @@ def main():
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
 
+    for name in HYBRIS_FILES:
+        dst = folder / "runtime" / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "runtime" / "windows" / name, dst)
+
     # Windows process plugins run inside an AppContainer that cannot query the
-    # host's WSL service or expose loopback audio directly. Declare the same
+    # loopback audio directly or run the FairPlay worker. Declare the same
     # `plugin.exe` binary as the unsandboxed desktop companion for the Windows
     # package only (keeping the Linux package fully sandboxed without it).
     win_manifest_path = folder / "manifest.json"
@@ -144,7 +135,7 @@ def main():
         subprocess.run(["bash", str(ROOT / "tools/check-package"), str(folder)], cwd=ROOT, check=True)
         subprocess.run(["bash", str(ROOT / "tools/check-package"), str(archive)], cwd=ROOT, check=True)
 
-    for path in (folder / "plugin.exe", worker_dst, archive):
+    for path in (folder / "plugin.exe", archive):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         size = path.stat().st_size
         print(f"{path} ({size} bytes)\nSHA256 {digest}")
